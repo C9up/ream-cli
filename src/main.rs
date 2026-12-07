@@ -9,6 +9,7 @@ mod commands;
 mod css;
 mod dev;
 mod doctor;
+mod envadd;
 mod envfile;
 mod mcp;
 mod mobile;
@@ -16,6 +17,7 @@ mod opener;
 mod scaffold;
 mod template;
 mod tools;
+mod tssource;
 mod ui;
 
 use clap::{Parser, Subcommand};
@@ -244,6 +246,21 @@ enum Commands {
         /// Print a key instead of writing it to .env
         #[arg(long, default_value_t = false)]
         show: bool,
+    },
+
+    /// Add a new environment variable to .env, .env.example, and its validation rule to start/env.ts
+    #[command(name = "env:add")]
+    EnvAdd {
+        /// Variable name. Will be converted to screaming snake case
+        name: Option<String>,
+        /// Variable value
+        value: Option<String>,
+        /// Type of the variable
+        #[arg(long = "type")]
+        var_type: Option<String>,
+        /// Allowed value for the enum type. Repeat the flag for each value
+        #[arg(long = "enum-values")]
+        enum_values: Vec<String>,
     },
 
     /// Build the app's Android APK (or AAB) from reamrc.ts's `mobile` config
@@ -626,6 +643,17 @@ fn main() {
         Commands::Inspect => commands::run_inspect(),
 
         Commands::GenerateKey { force, show } => commands::run_generate_key(force, show),
+        Commands::EnvAdd {
+            name,
+            value,
+            var_type,
+            enum_values,
+        } => envadd::run(envadd::EnvAddArgs {
+            name,
+            value,
+            var_type,
+            enum_values,
+        }),
         Commands::AndroidBuild { release, aab } => mobile::run_build(release || aab, aab),
         Commands::AndroidRun { release, device } => mobile::run_on_device(release, device.as_deref()),
         Commands::AndroidPublish { key } => mobile::run_publish(key.as_deref()),
@@ -791,6 +819,32 @@ mod dispatch_tests {
                 }
                 _ => panic!("{argv:?} should have been forwarded to the console"),
             }
+        }
+    }
+
+    #[test]
+    fn env_add_takes_every_enum_value_flag() {
+        match command_for(&[
+            "env:add",
+            "log level",
+            "info",
+            "--type=enum",
+            "--enum-values",
+            "debug",
+            "--enum-values=info",
+        ]) {
+            Commands::EnvAdd {
+                name,
+                value,
+                var_type,
+                enum_values,
+            } => {
+                assert_eq!(name.as_deref(), Some("log level"));
+                assert_eq!(value.as_deref(), Some("info"));
+                assert_eq!(var_type.as_deref(), Some("enum"));
+                assert_eq!(enum_values, ["debug", "info"]);
+            }
+            _ => panic!("`env:add` must parse as the native command"),
         }
     }
 }

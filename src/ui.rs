@@ -133,6 +133,12 @@ pub fn error(text: &str) {
     eprintln!("{}", message(Level::Error, text));
 }
 
+/// `DONE:    update .env file` -- one completed step of a command, the
+/// label padded to the width of the longest one (`SKIPPED:`).
+pub fn action_done(title: &str) {
+    println!("{} {}", pad_end(&paint("DONE:", GREEN), 8), title);
+}
+
 /// A heading above a block — the yellow `Usage:` and section titles.
 pub fn heading(text: &str) -> String {
     paint(text, YELLOW)
