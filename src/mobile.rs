@@ -1650,6 +1650,12 @@ pub fn run_on_device(release: bool, requested: Option<&str>) -> Result<(), Strin
             "Port {DEV_PORT} is taken: the JS is served on {port} (the phone still asks 8081)"
         ));
     }
+    if let Some(debug) = forward_debugger(&serial, &config.id) {
+        crate::ui::info(&format!(
+            "Debugger: chrome://inspect (localhost:{debug}), or \
+             devtools://devtools/bundled/js_app.html?experiments=true&v8only=true&ws=localhost:{debug}/orbit"
+        ));
+    }
     let adb_path = adb().get_program().to_os_string();
     let options = serde_json::json!({
         "mode": "serve",
@@ -1700,9 +1706,58 @@ const DEV_PORT: u16 = 8081;
 /// A free port for the JS server: 8081 when nothing listens on it, else the
 /// next free one (another app's server may hold 8081).
 fn dev_port() -> u16 {
-    (DEV_PORT..DEV_PORT + 100)
+    free_port(DEV_PORT)
+}
+
+/// `first` when nothing listens on it, else the next free port.
+fn free_port(first: u16) -> u16 {
+    (first..first + 100)
         .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .unwrap_or(DEV_PORT)
+        .unwrap_or(first)
+}
+
+/// The port DevTools finds a debug build's debugger on, as Node's inspector.
+const DEBUG_PORT: u16 = 9229;
+
+/// The debug build's socket for the Hermes debugger (orbit's host serves the
+/// Chrome DevTools protocol on it), forwarded to a port of this computer: the
+/// port an earlier run forwarded to it, else 9229 or the next free one.
+fn forward_debugger(serial: &str, id: &str) -> Option<u16> {
+    let socket = debugger_socket(id);
+    let listed = adb()
+        .args(["-s", serial, "forward", "--list"])
+        .output()
+        .ok()?;
+    if let Some(port) = forwarded_port(&String::from_utf8_lossy(&listed.stdout), serial, &socket) {
+        return Some(port);
+    }
+    let port = free_port(DEBUG_PORT);
+    let status = adb()
+        .args(["-s", serial, "forward"])
+        .arg(format!("tcp:{port}"))
+        .arg(&socket)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    status.success().then_some(port)
+}
+
+/// The abstract socket the debug build of app `id` serves DevTools on.
+fn debugger_socket(id: &str) -> String {
+    format!("localabstract:{id}.devtools")
+}
+
+/// In `adb forward --list` (`<serial> tcp:<port> <remote>` lines), the port
+/// already forwarded to `socket` on `serial`.
+fn forwarded_port(list: &str, serial: &str, socket: &str) -> Option<u16> {
+    list.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (device, local, remote) = (parts.next()?, parts.next()?, parts.next()?);
+        if device != serial || remote != socket {
+            return None;
+        }
+        local.strip_prefix("tcp:")?.parse().ok()
+    })
 }
 
 /// The app's JS in one file (`out`, with `out.map`), by the app's esbuild
@@ -2117,6 +2172,21 @@ mod tests {
         let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         assert_ne!(dev_port(), port);
         drop(held);
+    }
+
+    #[test]
+    fn the_debugger_reuses_the_port_an_earlier_run_forwarded() {
+        let socket = debugger_socket("com.example.app");
+        assert_eq!(socket, "localabstract:com.example.app.devtools");
+        let list = "other tcp:9229 localabstract:com.example.app.devtools\n\
+                    abc tcp:8081 tcp:8081\n\
+                    abc tcp:9230 localabstract:com.example.app.devtools\n";
+        assert_eq!(forwarded_port(list, "abc", &socket), Some(9230));
+        assert_eq!(
+            forwarded_port(list, "abc", "localabstract:other.devtools"),
+            None
+        );
+        assert_eq!(forwarded_port("", "abc", &socket), None);
     }
 
     /// The layout of an app at `root`, orbit installed in its node_modules.

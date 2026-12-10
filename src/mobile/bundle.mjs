@@ -5,8 +5,8 @@
 //
 // mode "build": writes `out` (and `out.map`), then exits.
 // mode "serve": rebuilds on every saved change and serves the bundle at
-// http://localhost:<port>/index.bundle, which a debug build fetches at its
-// start. Once a build is served, it starts the app on the device; each later
+// http://localhost:<port>/index.bundle (its source map beside it, at
+// index.bundle.map), which a debug build fetches at its start. Once a build is served, it starts the app on the device; each later
 // build that succeeds starts it again. It shows the app's logs (logcat tag
 // OrbitJS), with stack frames of the bundle mapped back to the sources.
 import { spawn, spawnSync } from "node:child_process";
@@ -149,14 +149,23 @@ onBuilt = (ok) => {
 	}
 };
 
+// The bundle names its source map, which DevTools (on this computer) fetches
+// from here: a breakpoint set in a source file lands in the bundle.
+const mapUrl = `http://localhost:${options.port}/index.bundle.map`;
 const server = http.createServer(async (request, response) => {
-	if (request.url?.split("?")[0] !== "/index.bundle") {
+	const route = request.url?.split("?")[0];
+	if (route !== "/index.bundle" && route !== "/index.bundle.map") {
 		response.writeHead(404).end();
 		return;
 	}
 	await pending;
 	try {
-		const body = readFileSync(options.out);
+		if (route === "/index.bundle.map") {
+			const body = readFileSync(`${options.out}.map`);
+			response.writeHead(200, { "content-type": "application/json" }).end(body);
+			return;
+		}
+		const body = Buffer.concat([readFileSync(options.out), Buffer.from(`\n//# sourceMappingURL=${mapUrl}\n`)]);
 		response.writeHead(200, { "content-type": "application/javascript" }).end(body);
 	} catch {
 		response.writeHead(503).end();
