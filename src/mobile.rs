@@ -7,16 +7,22 @@
 //! - the Android project is generated into `.ream/android` from the `mobile`
 //!   config (name, id, version, icon, permissions, signing) and from the
 //!   native parts its dependencies declare (`reamNative` in their
-//!   package.json: platform sources, CMake, C++ modules, specs, Rust crates).
-//!   It is regenerated on every run and never committed;
+//!   package.json: platform sources, Android libraries, CMake, JSI
+//!   installers, Rust crates). It is regenerated on every run and never
+//!   committed. The app runs on orbit's own Hermes host (`JsHost`,
+//!   `OrbitActivity`): no React Native;
+//! - the app's JS is bundled by the app's esbuild (`.ream/bundle.mjs`) and
+//!   compiled to Hermes bytecode by `hermesc` (from `hermes-compiler`, which
+//!   @c9up/orbit depends on) into the APK's `orbit.hbc`;
 //! - the Rust crates are cross-compiled for the phone's ABIs with the NDK's
 //!   linker, found from the environment or the SDK;
 //! - Gradle builds and signs it: release builds with the app's keystore
 //!   (passwords from the environment), debug builds with the standard debug
 //!   key;
 //! - `android:run` installs it over adb and starts it; a debug build loads its
-//!   JS from Metro, which `android:run` serves, so a change to the JS reloads
-//!   the app without a rebuild.
+//!   JS from the server `android:run` keeps (`bundle.mjs serve`), which
+//!   rebuilds on every saved change and starts the app again, without
+//!   reinstalling it, and shows the app's logs with the sources' lines.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -266,7 +272,7 @@ pub fn parse_config(rc: &Value, root: &Path) -> Result<MobileConfig, String> {
 
 /// The files ream-cli itself writes in the APK's assets: an app's folder may
 /// not hold them.
-const OWN_ASSETS: [&str; 1] = ["ream-updates.json"];
+const OWN_ASSETS: [&str; 2] = ["ream-updates.json", "orbit.hbc"];
 
 /// Copy the app's `mobile.assets` folder into the APK's assets (`dir`), on
 /// every run: what is there from an earlier run and not in the folder any
@@ -473,10 +479,12 @@ pub fn read_config(root: &Path) -> Result<MobileConfig, String> {
 
 // ---------------------------------------------------------------- native packages
 
+/// A package's JSI functions (`reamNative.android.jsi[]`): its header, and
+/// the `ns::install(jsi::Runtime&)` the app's library calls before the bundle.
 #[derive(Debug, Default)]
-pub struct CxxModule {
-    pub name: String,
+pub struct JsiInstall {
     pub header: String,
+    pub install: String,
 }
 
 /// What a dependency declares in `reamNative` (orbit's package.json is the
@@ -489,11 +497,10 @@ pub struct NativePackage {
     /// (`reamNative.android.bundleProvider`, as `pkg.Class.method`).
     pub bundle_provider: Option<String>,
     /// A static `(Application) -> Unit` the app calls when it starts, before
-    /// React Native loads (`reamNative.android.initializer`, as
+    /// the JS does (`reamNative.android.initializer`, as
     /// `pkg.Class.method`): where a package's native code gets the app's
     /// `Context` when it has no view or module to receive it.
     pub initializer: Option<String>,
-    pub specs: Option<PathBuf>,
     /// (Cargo.toml, library name)
     pub rust: Vec<(PathBuf, String)>,
     pub java: Option<PathBuf>,
@@ -507,7 +514,7 @@ pub struct NativePackage {
     pub modules: Vec<(String, String)>,
     /// (CMake file, the function that links it into a target)
     pub cmake: Option<(PathBuf, String)>,
-    pub cxx_modules: Vec<CxxModule>,
+    pub jsi: Vec<JsiInstall>,
 }
 
 fn package_json(dir: &Path) -> Option<Value> {
@@ -598,8 +605,17 @@ fn native_of(name: &str, root: &Path, pkg: &Value) -> Result<Option<NativePackag
             .to_string(),
         ..NativePackage::default()
     };
-    if let Some(specs) = text(native, "specs") {
-        out.specs = Some(inside(root, &specs, "specs", name)?);
+    // React Native's TurboModules: gone with React Native (orbit story 07-04).
+    let gone = native.get("specs").is_some()
+        || native
+            .get("android")
+            .is_some_and(|a| a.get("cxxModules").is_some());
+    if gone {
+        return Err(format!(
+            "{name}: reamNative.specs and reamNative.android.cxxModules were React Native's TurboModules, \
+             which a ream app no longer runs: declare JSI functions (reamNative.android.jsi) \
+             or Kotlin modules (reamNative.android.modules)"
+        ));
     }
     for krate in native
         .get("rust")
@@ -672,31 +688,33 @@ fn native_of(name: &str, root: &Path, pkg: &Value) -> Result<Option<NativePackag
         if let Some(initializer) = text(android, "initializer") {
             out.initializer = Some(static_method(name, "initializer", initializer)?);
         }
-        for module in android
-            .get("cxxModules")
+        for entry in android
+            .get("jsi")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let module_name = text(module, "name").ok_or_else(|| {
-                format!("{name}: reamNative.android.cxxModules[].name is required")
-            })?;
-            let header = text(module, "header").ok_or_else(|| {
-                format!("{name}: reamNative.android.cxxModules[].header is required")
-            })?;
-            let identifier =
-                |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.is_empty();
+            let header = text(entry, "header")
+                .ok_or_else(|| format!("{name}: reamNative.android.jsi[].header is required"))?;
+            let install = text(entry, "install")
+                .ok_or_else(|| format!("{name}: reamNative.android.jsi[].install is required"))?;
+            let identifier = |s: &str| {
+                !s.is_empty()
+                    && !s.starts_with(|c: char| c.is_ascii_digit())
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            };
             let header_ok = header
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
-                && !header.contains("..");
-            if !identifier(&module_name) || !header_ok {
-                return Err(format!("{name}: reamNative.android.cxxModules[] {module_name:?} / {header:?} is not a C++ class and header"));
+                && !header.contains("..")
+                && !header.starts_with('/');
+            let install_ok = install.split("::").all(identifier);
+            if !header_ok || !install_ok {
+                return Err(format!(
+                    "{name}: reamNative.android.jsi[] {header:?} / {install:?} is not a header and a C++ function (ns::install)"
+                ));
             }
-            out.cxx_modules.push(CxxModule {
-                name: module_name,
-                header,
-            });
+            out.jsi.push(JsiInstall { header, install });
         }
     }
     Ok(Some(out))
@@ -732,15 +750,12 @@ pub fn native_packages(root: &Path) -> Result<Vec<NativePackage>, String> {
     Ok(found)
 }
 
-/// The native runtime an update must match: React Native's version and every
-/// native package's name and version. JS built against another set may call
+/// The native runtime an update must match: Hermes' version (its bytecode
+/// format) and every native package's name and version. JS built against another set may call
 /// native code this build lacks, so a phone refuses it and waits for a store
 /// update (@c9up/robledo checks it; `android:publish` stamps it).
 pub fn runtime_version(layout: &Layout, natives: &[NativePackage]) -> String {
-    let rn = package_json(&layout.node_modules.join("react-native"))
-        .and_then(|p| p.get("version").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_default();
-    let mut parts = vec![format!("react-native@{rn}")];
+    let mut parts = vec![format!("hermes@{}", layout.hermes_version())];
     let mut packages: Vec<String> = natives
         .iter()
         .map(|n| format!("{}@{}", n.name, n.version))
@@ -756,24 +771,22 @@ pub fn runtime_version(layout: &Layout, natives: &[NativePackage]) -> String {
 const T_SETTINGS: &str = include_str!("mobile/android/settings.gradle");
 const T_BUILD: &str = include_str!("mobile/android/build.gradle");
 const T_PROPERTIES: &str = include_str!("mobile/android/gradle.properties");
-const T_PACKAGE: &str = include_str!("mobile/android/package.json");
 const T_APP: &str = include_str!("mobile/android/app.gradle");
 const T_MANIFEST: &str = include_str!("mobile/android/AndroidManifest.xml");
 const T_ACTIVITY: &str = include_str!("mobile/android/MainActivity.kt");
 const T_APPLICATION: &str = include_str!("mobile/android/MainApplication.kt");
 const T_CMAKE: &str = include_str!("mobile/android/CMakeLists.txt");
-const T_ONLOAD: &str = include_str!("mobile/android/OnLoad.cpp");
+const T_ORBIT_APP: &str = include_str!("mobile/android/orbit_app.cpp");
 const T_STRINGS: &str = include_str!("mobile/android/strings.xml");
 const T_STYLES: &str = include_str!("mobile/android/styles.xml");
-const T_METRO: &str = include_str!("mobile/android/metro.config.cjs");
-const T_RN_CONFIG: &str = include_str!("mobile/android/react-native.config.js");
+const T_STYLES_NIGHT: &str = include_str!("mobile/android/styles-night.xml");
+const T_BUNDLER: &str = include_str!("mobile/bundle.mjs");
 const T_PROGUARD: &str = include_str!("mobile/android/proguard-rules.pro");
 const T_GRADLEW: &str = include_str!("mobile/android/gradlew");
 const T_GRADLEW_BAT: &str = include_str!("mobile/android/gradlew.bat");
 const T_WRAPPER_PROPERTIES: &str = include_str!("mobile/android/gradle/gradle-wrapper.properties");
 const B_WRAPPER_JAR: &[u8] = include_bytes!("mobile/android/gradle/gradle-wrapper.jar");
 const B_DEBUG_KEYSTORE: &[u8] = include_bytes!("mobile/android/debug.keystore");
-const B_EDIT_TEXT: &[u8] = include_bytes!("mobile/android/res/rn_edit_text_material.xml");
 const B_ICON: &[u8] = include_bytes!("mobile/android/res/ic_launcher.png");
 const B_ICON_ROUND: &[u8] = include_bytes!("mobile/android/res/ic_launcher_round.png");
 
@@ -785,11 +798,6 @@ fn fill(template: &str, values: &[(&str, String)]) -> String {
     }
     debug_assert!(!out.contains("{{"), "unfilled template key in:\n{out}");
     out
-}
-
-/// The entry as Metro names it: relative, forward slashes, no extension.
-fn main_module(entry: &Path) -> String {
-    gradle_path(&entry.with_extension(""))
 }
 
 /// A path as Gradle and CMake take it: forward slashes, quotes escaped.
@@ -824,48 +832,17 @@ fn write(path: &Path, contents: &[u8]) -> Result<(), String> {
     crate::commands::write_regular_file(path, contents, 0o666)
 }
 
-/// The outermost directory above `root` (or `root` itself) that is a
-/// workspace root: a `pnpm-workspace.yaml`, or a package.json declaring
-/// `workspaces`. Without one, `root`.
-fn workspace_root(root: &Path) -> PathBuf {
-    root.ancestors()
-        .filter(|dir| {
-            dir.join("pnpm-workspace.yaml").is_file()
-                || package_json(dir).is_some_and(|p| p.get("workspaces").is_some())
-        })
-        .last()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.to_path_buf())
-}
-
-/// Metro's configuration for the app: its entry from the project root, the
-/// workspace watched, the export conditions our packages publish.
-fn metro_config(layout: &Layout) -> String {
-    fill(
-        T_METRO,
-        &[(
-            "workspaceRoot",
-            serde_json::to_string(&layout.workspace.to_string_lossy()).unwrap_or_default(),
-        )],
-    )
-}
-
-/// The directories `ream android:*` writes under the project.
+/// The directories `ream android:*` writes under the project, and the
+/// tools it builds with.
 pub struct Layout {
     pub root: PathBuf,
     pub ream: PathBuf,
     pub android: PathBuf,
     pub rust: PathBuf,
-    /// The directory react-native really sits in (its link followed): its own
-    /// dependencies — the Gradle plugin, codegen, Hermes' compiler — are
-    /// there, which an app under pnpm's isolated linker does not see.
-    pub node_modules: PathBuf,
-    /// The app's React Native CLI (autolinking runs it).
-    pub community_cli: Option<PathBuf>,
-    /// The outermost workspace the app belongs to (a pnpm or npm/yarn
-    /// workspace root), else the app: what Metro watches, so packages linked
-    /// from elsewhere in the monorepo resolve.
-    pub workspace: PathBuf,
+    /// @c9up/orbit's directory (its link followed): `hermes-compiler`, its
+    /// dependency, is found from there, which an app under pnpm's isolated
+    /// linker does not see from its own node_modules.
+    pub orbit: PathBuf,
 }
 
 impl Layout {
@@ -873,71 +850,52 @@ impl Layout {
         let root = root
             .canonicalize()
             .map_err(|e| format!("{}: {e}", root.display()))?;
-        let rn = find_package(&root, "react-native")
-            .ok_or("react-native is not installed: add it to the app's dependencies")?;
-        // The node_modules really holding react-native: its tooling lives beside it.
-        let rn = rn.canonicalize().unwrap_or(rn);
-        let node_modules = rn
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or("react-native has no parent directory")?;
+        let orbit = find_package(&root, "@c9up/orbit")
+            .ok_or("@c9up/orbit is not installed: a ream mobile app renders through it")?;
+        let orbit = orbit.canonicalize().unwrap_or(orbit);
         let ream = root.join(".ream");
         Ok(Layout {
             android: ream.join("android"),
             rust: ream.join("rust"),
-            community_cli: find_package(&root, "@react-native-community/cli"),
-            workspace: workspace_root(&root),
             ream,
             root,
-            node_modules,
+            orbit,
         })
+    }
+
+    /// `hermes-compiler`, the Hermes release orbit's host is built against.
+    fn hermes_compiler(&self) -> Option<PathBuf> {
+        find_package(&self.orbit, "hermes-compiler")
+    }
+
+    /// Hermes' version: the compiler's, which the app's `hermes-android`
+    /// must match (one bytecode format).
+    pub fn hermes_version(&self) -> String {
+        self.hermes_compiler()
+            .and_then(|dir| package_json(&dir))
+            .and_then(|p| p.get("version").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default()
     }
 
     /// What the build needs and the app does not have, as one message naming
     /// the install that fixes it — before anything is generated or compiled,
     /// rather than from deep inside Gradle.
     pub fn check_tooling(&self) -> Result<(), String> {
-        let rn = package_json(&self.node_modules.join("react-native"))
-            .and_then(|p| p.get("version").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_default();
         let mut missing = Vec::new();
-        for (package, what) in [
-            ("@react-native/gradle-plugin", "the Gradle plugin"),
-            ("@react-native/codegen", "codegen"),
-        ] {
-            if !self
-                .node_modules
-                .join(package)
-                .join("package.json")
-                .is_file()
-            {
-                missing.push(format!("{package}@{rn} ({what})"));
-            }
+        if find_package(&self.root, "esbuild").is_none() {
+            missing.push("The app's bundler is missing: pnpm add -D esbuild".to_string());
         }
-        if self.community_cli.is_none() {
-            missing.push("@react-native-community/cli (autolinking)".to_string());
-        }
-        if find_package(&self.root, "@react-native/metro-config").is_none() {
-            missing.push(format!("@react-native/metro-config@{rn} (Metro)"));
-        }
-        // Babel injects its helpers into every module it transpiles; React
-        // Native's preset wants the 7.x line (a bare `pnpm add` gives 8).
-        let runtime = find_package(&self.root, "@babel/runtime")
-            .and_then(|dir| package_json(&dir))
-            .and_then(|p| p.get("version").and_then(Value::as_str).map(str::to_string));
-        if !runtime.is_some_and(|v| v.starts_with("7.")) {
-            missing.push("@babel/runtime@7 (Babel's helpers)".to_string());
+        if self.hermes_compiler().is_none() {
+            missing.push(
+                "Hermes' compiler (hermes-compiler, a dependency of @c9up/orbit) is missing: reinstall the app's dependencies"
+                    .to_string(),
+            );
         }
         if missing.is_empty() {
             return Ok(());
         }
-        let names = missing
-            .iter()
-            .map(|m| m.split(' ').next().unwrap_or(m).to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
         Err(format!(
-            "The Android build needs packages this app does not have:\n  - {}\nInstall them: pnpm add -D {names}",
+            "The Android build cannot start:\n  - {}",
             missing.join("\n  - ")
         ))
     }
@@ -946,12 +904,12 @@ impl Layout {
 /// Write `.ream/android` for `config` and the native packages.
 /// The app's styles for the phone: Tailwind over the app, as its web build
 /// runs it, compiled into the table orbit reads (`.ream/orbit-styles.json`,
-/// which Metro serves as `@c9up/orbit-styles`). The entry is `mobile.css`, else
+/// which the bundler resolves `@c9up/orbit-styles` to). The entry is `mobile.css`, else
 /// `@import "tailwindcss"` scanning the mobile entry's directory. Without
 /// Tailwind installed the table is empty: every class is reported unknown.
 fn styles(layout: &Layout, config: &MobileConfig) -> Result<(), String> {
     let out = layout.ream.join("orbit-styles.json");
-    // The app's own Tailwind, from its node_modules (not react-native's).
+    // The app's own Tailwind, from its node_modules.
     let bin = crate::tools::local_bin(&layout.root, "tailwindcss")
         .unwrap_or_else(|| layout.root.join("node_modules/.bin/tailwindcss"));
     if !bin.exists() {
@@ -1033,16 +991,18 @@ pub fn generate(
         );
     }
     // Called in every build so the package can open its state; its choice
-    // is used in release builds only (a debug build loads its JS from Metro).
-    let bundle_file = providers
+    // is used in release builds only (a debug build loads its JS from
+    // `android:run`'s server).
+    let (bundle_file, bundle_note) = providers
         .first()
         .map(|(name, provider)| {
-            format!(
-                "      // {name}: the bundle to launch, an update or the app's own.\n      jsBundleFilePath = {provider}(applicationContext).takeUnless {{ BuildConfig.DEBUG }},\n"
+            (
+                format!("{provider}(this).takeUnless {{ BuildConfig.DEBUG }}"),
+                format!(", or the update {name} picks"),
             )
         })
-        .unwrap_or_default();
-    // Each package's start hook, in the packages' order, before React Native loads.
+        .unwrap_or_else(|| ("null".to_string(), String::new()));
+    // Each package's start hook, in the packages' order, before the JS starts.
     let initializers = natives
         .iter()
         .filter_map(|n| {
@@ -1115,28 +1075,29 @@ pub fn generate(
         .map(|p| format!("\"{}\"", gradle_path(p)))
         .collect::<Vec<_>>()
         .join(", ");
+    let jsi: Vec<(&str, &JsiInstall)> = natives
+        .iter()
+        .flat_map(|n| n.jsi.iter().map(move |j| (n.name.as_str(), j)))
+        .collect();
     let values = [
-        ("projectRoot", gradle_path(&layout.root)),
-        ("reamDir", gradle_path(&layout.ream)),
-        ("nodeModules", gradle_path(&layout.node_modules)),
-        (
-            "communityCli",
-            layout
-                .community_cli
-                .as_deref()
-                .map(gradle_path)
-                .unwrap_or_default(),
-        ),
         ("gradleName", gradle_name.clone()),
         ("minSdk", MIN_SDK.to_string()),
         ("ndkVersion", ndk_version.to_string()),
-        ("abis", config.abis.join(",")),
+        (
+            "abiFilters",
+            config
+                .abis
+                .iter()
+                .map(|abi| format!("\"{}\"", abi.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        ("hermesVersion", layout.hermes_version()),
         ("version", config.version.replace('"', "")),
         ("id", config.id.clone()),
         ("build", config.build.to_string()),
-        ("entry", gradle_path(&layout.root.join(&config.entry))),
-        ("mainModule", main_module(&config.entry)),
         ("bundleFile", bundle_file),
+        ("bundleNote", bundle_note),
         ("initializers", initializers),
         (
             "networkSecurity",
@@ -1146,20 +1107,30 @@ pub fn generate(
                 String::new()
             },
         ),
-        ("metroConfig", gradle_path(&layout.ream.join("metro.config.cjs"))),
         ("javaDirs", java_dirs),
         ("gradleIncludes", gradle_includes),
         ("gradleDeps", gradle_deps),
         ("modules", modules),
         ("rustDir", gradle_path(&layout.rust)),
-        ("releaseSigning", release.as_ref().map(|r| r.0.clone()).unwrap_or_default()),
-        ("releaseSigningUse", release.map(|r| r.1).unwrap_or_default()),
+        (
+            "releaseSigning",
+            release.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+        ),
+        (
+            "releaseSigningUse",
+            release.map(|r| r.1).unwrap_or_default(),
+        ),
         (
             "permissions",
             config
                 .permissions
                 .iter()
-                .map(|p| format!("    <uses-permission android:name=\"{}\" />\n", xml_escape(p)))
+                .map(|p| {
+                    format!(
+                        "    <uses-permission android:name=\"{}\" />\n",
+                        xml_escape(p)
+                    )
+                })
                 .collect(),
         ),
         ("name", xml_escape(&config.name)),
@@ -1169,30 +1140,25 @@ pub fn generate(
                 .iter()
                 .filter_map(|n| n.cmake.as_ref().map(|c| (n, c)))
                 .map(|(n, (file, link))| {
-                    format!("# {}\ninclude(\"{}\")\n{link}(${{CMAKE_PROJECT_NAME}})\n", n.name, gradle_path(file))
+                    format!(
+                        "# {}\ninclude(\"{}\")\n{link}(${{CMAKE_PROJECT_NAME}})\n",
+                        n.name,
+                        gradle_path(file)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
         (
-            "cxxIncludes",
-            natives
-                .iter()
-                .flat_map(|n| &n.cxx_modules)
-                .map(|m| format!("#include <{}>\n", m.header))
+            "jsiIncludes",
+            jsi.iter()
+                .map(|(package, j)| format!("// {package}\n#include <{}>\n", j.header))
                 .collect(),
         ),
         (
-            "cxxModules",
-            natives
-                .iter()
-                .flat_map(|n| &n.cxx_modules)
-                .map(|m| {
-                    format!(
-                        "  if (name == {0}::kModuleName) {{\n    return std::make_shared<{0}>(jsInvoker);\n  }}\n",
-                        m.name
-                    )
-                })
+            "jsiInstalls",
+            jsi.iter()
+                .map(|(_, j)| format!("  {}(rt);\n", j.install))
                 .collect(),
         ),
     ];
@@ -1206,7 +1172,6 @@ pub fn generate(
         &a.join("gradle.properties"),
         fill(T_PROPERTIES, &values).as_bytes(),
     )?;
-    write(&a.join("package.json"), fill(T_PACKAGE, &values).as_bytes())?;
     write(&a.join("gradlew"), T_GRADLEW.as_bytes())?;
     write(&a.join("gradlew.bat"), T_GRADLEW_BAT.as_bytes())?;
     write(
@@ -1245,8 +1210,8 @@ pub fn generate(
         fill(T_CMAKE, &values).as_bytes(),
     )?;
     write(
-        &main.join("jni/OnLoad.cpp"),
-        fill(T_ONLOAD, &values).as_bytes(),
+        &main.join("jni/orbit_app.cpp"),
+        fill(T_ORBIT_APP, &values).as_bytes(),
     )?;
     write(
         &main.join("res/values/strings.xml"),
@@ -1254,8 +1219,8 @@ pub fn generate(
     )?;
     write(&main.join("res/values/styles.xml"), T_STYLES.as_bytes())?;
     write(
-        &main.join("res/drawable/rn_edit_text_material.xml"),
-        B_EDIT_TEXT,
+        &main.join("res/values-night/styles.xml"),
+        T_STYLES_NIGHT.as_bytes(),
     )?;
     // One density: Android scales the icon for the others.
     let (icon, round) = match &config.icon {
@@ -1271,10 +1236,7 @@ pub fn generate(
         &main.join("res/mipmap-xxxhdpi/ic_launcher_round.png"),
         &round,
     )?;
-    write(
-        &layout.ream.join("metro.config.cjs"),
-        metro_config(layout).as_bytes(),
-    )?;
+    write(&layout.ream.join("bundle.mjs"), T_BUNDLER.as_bytes())?;
     styles(layout, config)?;
     // Android refuses plain http in a release build: an update server on
     // this computer (or the emulator's host) is let through, and only it.
@@ -1308,51 +1270,20 @@ pub fn generate(
             let _ = std::fs::remove_file(&updates_config);
         }
     }
-    write(
-        &layout.ream.join("react-native.config.js"),
-        fill(T_RN_CONFIG, &values).as_bytes(),
-    )?;
-    // React Native's CLI reads the dependencies to autolink from here.
-    let app = package_json(&layout.root).unwrap_or(Value::Null);
-    let mut dependencies = serde_json::Map::new();
-    for field in ["dependencies", "devDependencies"] {
-        if let Some(map) = app.get(field).and_then(Value::as_object) {
-            dependencies.extend(map.clone());
-        }
-    }
-    let cli_package = serde_json::json!({
-        "name": format!("{gradle_name}-ream"),
-        "private": true,
-        "description": "Generated by `ream android:*`: the app's dependencies, for React Native's autolinking.",
-        "dependencies": dependencies,
-    });
-    write(
-        &layout.ream.join("package.json"),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&cli_package).unwrap_or_default()
-        )
-        .as_bytes(),
-    )?;
-    // The specs React Native's codegen reads (package.json above names them
-    // AppSpecs, the header orbit's C++ module includes).
-    let specs = a.join("specs");
-    if specs.exists() {
-        std::fs::remove_dir_all(&specs).map_err(|e| format!("{}: {e}", specs.display()))?;
-    }
-    for native in natives {
-        let Some(dir) = &native.specs else { continue };
-        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "ts" || e == "js")
-            {
-                let file = path.file_name().map(PathBuf::from).unwrap_or_default();
-                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                write(&specs.join(file), &bytes)?;
-            }
+    // What a build on React Native generated (before orbit story 07-04).
+    for stale in [
+        a.join("package.json"),
+        a.join("specs"),
+        main.join("jni/OnLoad.cpp"),
+        main.join("res/drawable/rn_edit_text_material.xml"),
+        layout.ream.join("metro.config.cjs"),
+        layout.ream.join("react-native.config.js"),
+        layout.ream.join("package.json"),
+    ] {
+        if stale.is_dir() {
+            std::fs::remove_dir_all(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
+        } else if stale.is_file() {
+            std::fs::remove_file(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
     let ignore = layout.ream.join(".gitignore");
@@ -1564,6 +1495,15 @@ pub fn build(
     )?;
     crate::ui::info("Generating .ream/android");
     generate(&layout, &config, &natives, &ndk_version(&ndk))?;
+    // The app's JS, as Hermes bytecode in the APK: what a release build runs,
+    // and a debug build when `android:run`'s server does not answer.
+    let js = layout.ream.join("bundle/index.bundle");
+    bundle_js(&layout, &config, &js, !options.release)?;
+    compile_bytecode(
+        &layout,
+        &js,
+        &layout.android.join("app/src/main/assets/orbit.hbc"),
+    )?;
     build_rust(&layout, &natives, &config.abis, &ndk)?;
     let task = match (options.bundle, options.release) {
         (true, _) => "bundleRelease",
@@ -1578,10 +1518,7 @@ pub fn build(
     };
     let status = Command::new(layout.android.join(gradlew.trim_start_matches("./")))
         .current_dir(&layout.android)
-        .args([
-            task,
-            &format!("-PreactNativeArchitectures={}", config.abis.join(",")),
-        ])
+        .arg(task)
         .env("ANDROID_NDK_HOME", &ndk)
         .status()
         .map_err(|e| format!("gradlew: {e}"))?;
@@ -1690,90 +1627,133 @@ pub fn run_on_device(release: bool, requested: Option<&str>) -> Result<(), Strin
         );
         return Err(install_failure(&said));
     }
-    // The debug build fetches its JS from Metro on the computer, and asks the
-    // phone's port 8081 for it: Metro takes 8081 when it is free, else the
-    // next free port — another app's Metro may hold 8081, and answering its
-    // status probe, it used to be taken for ours — and adb maps 8081 to it.
-    let port = if release { METRO_PORT } else { metro_port() };
-    if !release {
-        let _ = adb()
-            .args(["-s", &serial, "reverse", "tcp:8081"])
-            .arg(format!("tcp:{port}"))
-            .status();
-    }
     let activity = format!("{}/.MainActivity", config.id);
-    let launch = || {
+    if release {
         adb()
             .args(["-s", &serial, "shell", "am", "start", "-n", &activity])
             .status()
-            .map_err(|e| format!("adb: {e}"))
-    };
-    if release {
-        launch()?;
+            .map_err(|e| format!("adb: {e}"))?;
         crate::ui::success(&format!("{} is running on {serial}", config.name));
         return Ok(());
     }
-    // The debug build fetches its JS from Metro: Metro first, then the app.
-    let mut metro = Command::new("node")
-        .current_dir(&layout.root)
-        .arg(layout.node_modules.join("react-native/cli.js"))
-        .args(["start", "--port", &port.to_string(), "--config"])
-        .arg(layout.ream.join("metro.config.cjs"))
-        .spawn()
-        .map_err(|e| format!("Metro: {e}"))?;
-    if port != METRO_PORT {
+    // The debug build asks the phone's port 8081 for its JS: the server takes
+    // 8081 when it is free, else the next free port, and adb maps 8081 to it.
+    let port = dev_port();
+    let _ = adb()
+        .args(["-s", &serial, "reverse", "tcp:8081"])
+        .arg(format!("tcp:{port}"))
+        // adb prints the port it maps, a bare "8081" among ream's lines.
+        .stdout(std::process::Stdio::null())
+        .status();
+    if port != DEV_PORT {
         crate::ui::info(&format!(
-            "Port {METRO_PORT} is taken: Metro serves on {port} (the phone still asks 8081)"
+            "Port {DEV_PORT} is taken: the JS is served on {port} (the phone still asks 8081)"
         ));
     }
-    if !wait_for_metro(port, std::time::Duration::from_secs(60)) {
-        let _ = metro.kill();
-        return Err(format!(
-            "Metro did not answer on localhost:{port} within a minute"
-        ));
+    let adb_path = adb().get_program().to_os_string();
+    let options = serde_json::json!({
+        "mode": "serve",
+        "root": layout.root,
+        "entry": gradle_path(&config.entry),
+        "styles": layout.ream.join("orbit-styles.json"),
+        "out": layout.ream.join("dev/index.bundle"),
+        "dev": true,
+        "port": port,
+        "adb": adb_path.to_string_lossy(),
+        "serial": serial,
+        "id": config.id,
+        "activity": activity,
+    });
+    let mut server = Command::new("node")
+        .current_dir(&layout.root)
+        .arg(layout.ream.join("bundle.mjs"))
+        .arg(options.to_string())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("node: {e}"))?;
+    let stdout = server.stdout.take().ok_or("node: no output")?;
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(stdout).lines() {
+        let line = line.map_err(|e| format!("node: {e}"))?;
+        match line.as_str() {
+            "ream:ready" => crate::ui::success(&format!(
+                "{} is running on {serial}: a saved change reloads it (Ctrl+C stops)",
+                config.name
+            )),
+            "ream:rebuilt" => crate::ui::info("Reloaded"),
+            "ream:failed" => {
+                crate::ui::warning("The JS did not build: the app keeps the last bundle")
+            }
+            _ => println!("{line}"),
+        }
     }
-    launch()?;
-    crate::ui::success(&format!(
-        "{} is running on {serial}; Metro serves its JS — a saved change reloads it (Ctrl+C stops Metro)",
-        config.name
-    ));
-    let status = metro.wait().map_err(|e| format!("Metro: {e}"))?;
+    let status = server.wait().map_err(|e| format!("node: {e}"))?;
     if !status.success() {
-        return Err("Metro stopped with an error".into());
+        return Err("The JS server stopped with an error".into());
     }
     Ok(())
 }
 
-/// The port the phone asks for its JS (React Native's default dev server port).
-const METRO_PORT: u16 = 8081;
+/// The port the phone asks for its JS.
+const DEV_PORT: u16 = 8081;
 
-/// A free port for Metro: 8081 when nothing listens on it, else the next free one.
-fn metro_port() -> u16 {
-    (METRO_PORT..METRO_PORT + 100)
+/// A free port for the JS server: 8081 when nothing listens on it, else the
+/// next free one (another app's server may hold 8081).
+fn dev_port() -> u16 {
+    (DEV_PORT..DEV_PORT + 100)
         .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .unwrap_or(METRO_PORT)
+        .unwrap_or(DEV_PORT)
 }
 
-/// Whether Metro answers its status probe on `port` before `timeout`.
-fn wait_for_metro(port: u16, timeout: std::time::Duration) -> bool {
-    use std::io::{Read, Write};
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut reply = String::new();
-            if stream
-                .write_all(b"GET /status HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                .is_ok()
-                && stream.read_to_string(&mut reply).is_ok()
-                && reply.contains("packager-status:running")
-            {
-                return true;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+/// The app's JS in one file (`out`, with `out.map`), by the app's esbuild
+/// through `.ream/bundle.mjs`, which `generate` writes.
+fn bundle_js(layout: &Layout, config: &MobileConfig, out: &Path, dev: bool) -> Result<(), String> {
+    crate::ui::info("Bundling the app's JS");
+    let options = serde_json::json!({
+        "mode": "build",
+        "root": layout.root,
+        "entry": gradle_path(&config.entry),
+        "styles": layout.ream.join("orbit-styles.json"),
+        "out": out,
+        "dev": dev,
+    });
+    let status = Command::new("node")
+        .current_dir(&layout.root)
+        .arg(layout.ream.join("bundle.mjs"))
+        .arg(options.to_string())
+        .status()
+        .map_err(|e| format!("node: {e}"))?;
+    if !status.success() {
+        return Err("Bundling the JS failed (esbuild's errors above)".into());
     }
-    false
+    Ok(())
+}
+
+/// `js` as Hermes bytecode at `out`.
+fn compile_bytecode(layout: &Layout, js: &Path, out: &Path) -> Result<(), String> {
+    crate::ui::info("Compiling it for Hermes");
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // -Wno-undefined-variable: setTimeout, URL, fetch and the other web APIs
+    // are globals orbit's host installs when it starts, which hermesc cannot
+    // see; it warned about each of them.
+    let status = Command::new(hermesc(layout)?)
+        .args([
+            "-O",
+            "-Xes6-block-scoping",
+            "-Wno-undefined-variable",
+            "-emit-binary",
+            "-out",
+        ])
+        .arg(out)
+        .arg(js)
+        .status()
+        .map_err(|e| format!("hermesc: {e}"))?;
+    if !status.success() {
+        return Err("Hermes could not compile the bundle".into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- over-the-air updates
@@ -1897,7 +1877,7 @@ pub fn run_generate_update_key(out: Option<&str>, force: bool) -> Result<(), Str
     Ok(())
 }
 
-fn hermesc(node_modules: &Path) -> Result<PathBuf, String> {
+fn hermesc(layout: &Layout) -> Result<PathBuf, String> {
     let os = if cfg!(target_os = "macos") {
         "osx-bin"
     } else if cfg!(target_os = "windows") {
@@ -1910,15 +1890,17 @@ fn hermesc(node_modules: &Path) -> Result<PathBuf, String> {
     } else {
         "hermesc"
     };
-    let path = node_modules
-        .join("hermes-compiler/hermesc")
+    let path = layout
+        .hermes_compiler()
+        .unwrap_or_default()
+        .join("hermesc")
         .join(os)
         .join(name);
     if path.is_file() {
         Ok(path)
     } else {
         Err(format!(
-            "Hermes' compiler is missing ({}): reinstall react-native",
+            "Hermes' compiler is missing ({}): reinstall the app's dependencies",
             path.display()
         ))
     }
@@ -1965,10 +1947,8 @@ pub fn run_publish(key_file: Option<&str>) -> Result<(), String> {
     let layout = Layout::new(&root)?;
     let natives = native_packages(&layout.root)?;
     let runtime = runtime_version(&layout, &natives);
-    write(
-        &layout.ream.join("metro.config.cjs"),
-        metro_config(&layout).as_bytes(),
-    )?;
+    layout.check_tooling()?;
+    write(&layout.ream.join("bundle.mjs"), T_BUNDLER.as_bytes())?;
     styles(&layout, &config)?;
     let work = layout.ream.join("publish");
     if work.exists() {
@@ -1976,43 +1956,9 @@ pub fn run_publish(key_file: Option<&str>) -> Result<(), String> {
     }
     let files_dir = work.join("files");
     std::fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
-    crate::ui::info("Bundling the app's JS");
     let js = work.join("index.android.bundle.js");
-    let status = Command::new("node")
-        .current_dir(&layout.root)
-        .arg(layout.node_modules.join("react-native/cli.js"))
-        .args([
-            "bundle",
-            "--platform",
-            "android",
-            "--dev",
-            "false",
-            "--minify",
-            "false",
-            "--entry-file",
-        ])
-        .arg(layout.root.join(&config.entry))
-        .arg("--bundle-output")
-        .arg(&js)
-        .arg("--assets-dest")
-        .arg(&files_dir)
-        .arg("--config")
-        .arg(layout.ream.join("metro.config.cjs"))
-        .status()
-        .map_err(|e| format!("Metro: {e}"))?;
-    if !status.success() {
-        return Err("Bundling the JS failed".into());
-    }
-    crate::ui::info("Compiling it for Hermes");
-    let status = Command::new(hermesc(&layout.node_modules)?)
-        .args(["-emit-binary", "-O", "-out"])
-        .arg(files_dir.join("index.android.bundle"))
-        .arg(&js)
-        .status()
-        .map_err(|e| format!("hermesc: {e}"))?;
-    if !status.success() {
-        return Err("Hermes could not compile the bundle".into());
-    }
+    bundle_js(&layout, &config, &js, false)?;
+    compile_bytecode(&layout, &js, &files_dir.join("index.android.bundle"))?;
     let mut entries = Vec::new();
     let mut bundle_digest = String::new();
     for path in files_under(&files_dir)? {
@@ -2098,7 +2044,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_package_s_start_hook_runs_before_react_native_loads() {
+    fn a_package_s_start_hook_runs_before_the_js_starts() {
         let root = project("initializer");
         install(
             &root,
@@ -2125,94 +2071,63 @@ mod tests {
     // A symlink, as pnpm makes it: Unix here (Windows CI compiles the tests).
     #[cfg(unix)]
     #[test]
-    fn finds_react_native_s_tooling_behind_pnpm_s_link_and_names_what_is_missing() {
+    fn finds_hermes_beside_orbit_behind_pnpm_s_link_and_names_what_is_missing() {
         let root = project("tooling");
-        // pnpm's isolated linker: react-native and its own dependencies in the
-        // store, only a link to react-native in the app's node_modules.
-        let store = root.join("node_modules/.pnpm/react-native@0.87.1/node_modules");
-        for name in [
-            "react-native",
-            "@react-native/gradle-plugin",
-            "@react-native/codegen",
+        // pnpm's isolated linker: orbit and its own dependencies in the store,
+        // only a link to orbit in the app's node_modules.
+        let store = root.join("node_modules/.pnpm/@c9up+orbit@0.1.4/node_modules");
+        for (name, version) in [
+            ("@c9up/orbit", "0.1.4"),
+            ("hermes-compiler", "250829098.0.17"),
         ] {
             std::fs::create_dir_all(store.join(name)).unwrap();
             std::fs::write(
                 store.join(name).join("package.json"),
-                json!({ "version": "0.87.1" }).to_string(),
+                json!({ "version": version }).to_string(),
             )
             .unwrap();
         }
+        std::fs::create_dir_all(root.join("node_modules/@c9up")).unwrap();
         std::os::unix::fs::symlink(
-            store.join("react-native"),
-            root.join("node_modules/react-native"),
+            store.join("@c9up/orbit"),
+            root.join("node_modules/@c9up/orbit"),
         )
         .unwrap();
         let layout = Layout::new(&root).unwrap();
-        assert_eq!(layout.node_modules, store.canonicalize().unwrap());
-        // The app's own tooling is still missing: named at once, with the install.
+        assert_eq!(
+            layout.orbit,
+            store.join("@c9up/orbit").canonicalize().unwrap()
+        );
+        // The Maven Hermes the app links is the compiler's release.
+        assert_eq!(layout.hermes_version(), "250829098.0.17");
+        // The app's bundler is still missing: named at once, with the install.
         let error = layout.check_tooling().unwrap_err();
-        assert!(error.contains("@react-native-community/cli"), "{error}");
-        assert!(
-            error.contains("@react-native/metro-config@0.87.1"),
-            "{error}"
-        );
-        assert!(!error.contains("gradle-plugin"), "{error}");
-        assert!(
-            error.contains(
-                "pnpm add -D @react-native-community/cli @react-native/metro-config@0.87.1"
-            ),
-            "{error}"
-        );
-        assert!(error.contains("@babel/runtime@7"), "{error}");
-        install(&root, "@react-native-community/cli", json!({}));
-        install(&root, "@react-native/metro-config", json!({}));
-        // The 8.x line is not what React Native's Babel preset wants.
-        install(&root, "@babel/runtime", json!({ "version": "8.0.0" }));
-        assert!(Layout::new(&root)
-            .unwrap()
-            .check_tooling()
-            .unwrap_err()
-            .contains("@babel/runtime@7"));
-        install(&root, "@babel/runtime", json!({ "version": "7.29.15" }));
+        assert!(error.contains("pnpm add -D esbuild"), "{error}");
+        assert!(!error.contains("hermes-compiler"), "{error}");
+        install(&root, "esbuild", json!({}));
         Layout::new(&root).unwrap().check_tooling().unwrap();
+        // Without orbit, nothing renders.
+        let bare = project("tooling-bare");
+        assert!(Layout::new(&bare).err().unwrap().contains("@c9up/orbit"));
     }
 
     #[test]
-    fn metro_watches_the_workspace_and_asks_esm_packages_for_their_conditions() {
-        let mono = temp("workspace");
-        std::fs::write(mono.join("pnpm-workspace.yaml"), "packages: [apps/*]").unwrap();
-        let app = mono.join("apps/mobile");
-        std::fs::create_dir_all(&app).unwrap();
-        assert_eq!(workspace_root(&app), mono);
-        let alone = temp("alone");
-        assert_eq!(workspace_root(&alone), alone);
-        let layout = Layout {
-            root: app.clone(),
-            ream: app.join(".ream"),
-            android: app.join(".ream/android"),
-            rust: app.join(".ream/rust"),
-            node_modules: app.join("node_modules"),
-            community_cli: None,
-            workspace: mono.clone(),
-        };
-        let config = metro_config(&layout);
-        assert!(config.contains(&serde_json::to_string(&mono.to_string_lossy()).unwrap()));
-        // `import` for @c9up's ESM-only packages alone: everywhere, it gave
-        // @babel/runtime's ESM helpers to CommonJS callers.
-        assert!(
-            config.contains(r#"unstable_conditionNames: ["react-native", "import", "default"]"#)
-        );
-        assert!(config.contains(r#"moduleName.startsWith("@c9up/")"#));
-        assert!(config.contains(r#"nodeModulesPaths: [path.join(projectRoot, "node_modules")]"#));
-        assert!(!config.contains("{{"));
-    }
-
-    #[test]
-    fn metro_takes_the_next_free_port_when_8081_is_held() {
-        let port = metro_port();
+    fn the_js_server_takes_the_next_free_port_when_8081_is_held() {
+        let port = dev_port();
         let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        assert_ne!(metro_port(), port);
+        assert_ne!(dev_port(), port);
         drop(held);
+    }
+
+    /// The layout of an app at `root`, orbit installed in its node_modules.
+    fn layout_at(root: &Path) -> Layout {
+        Layout {
+            root: root.to_path_buf(),
+            ream: root.join(".ream"),
+            android: root.join(".ream/android"),
+            rust: root.join(".ream/rust"),
+            orbit: root.join("node_modules/@c9up/orbit"),
+        }
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -2424,7 +2339,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.css, Some(PathBuf::from("mobile/app.css")));
-        install(&root, "react-native", json!({ "version": "0.87.1" }));
+        install(&root, "@c9up/orbit", json!({ "version": "0.1.4" }));
         let layout = Layout::new(&root).unwrap();
         // mobile.css without Tailwind installed is a mistake to name.
         assert!(styles(&layout, &config)
@@ -2475,10 +2390,9 @@ mod tests {
             &root,
             "@c9up/orbit",
             json!({ "reamNative": {
-            "specs": "specs",
             "rust": [{ "manifest": "crates/host/Cargo.toml", "lib": "orbit_host" }],
-            "android": { "java": "android/java", "cmake": { "file": "android/orbit.cmake", "link": "orbit_link" },
-                         "cxxModules": [{ "name": "NativeOrbit", "header": "NativeOrbit.h" }] } } }),
+            "android": { "java": "android/java", "cmake": { "file": "android/orbit.cmake", "link": "orbit_host_link" },
+                         "jsi": [{ "header": "orbit_extra.h", "install": "orbit::extra::install" }] } } }),
         );
         let natives = native_packages(&root).unwrap();
         assert_eq!(natives.len(), 1);
@@ -2490,8 +2404,42 @@ mod tests {
             .unwrap()
             .ends_with("node_modules/@c9up/orbit/android/java"));
         assert_eq!(orbit.rust[0].1, "orbit_host");
-        assert_eq!(orbit.cmake.as_ref().unwrap().1, "orbit_link");
-        assert_eq!(orbit.cxx_modules[0].name, "NativeOrbit");
+        assert_eq!(orbit.cmake.as_ref().unwrap().1, "orbit_host_link");
+        assert_eq!(orbit.jsi[0].header, "orbit_extra.h");
+        assert_eq!(orbit.jsi[0].install, "orbit::extra::install");
+        // Written into C++: a header path and a qualified name, nothing else.
+        for (jsi, error) in [
+            (
+                json!([{ "header": "x.h", "install": "a::b(); evil" }]),
+                "C++ function",
+            ),
+            (
+                json!([{ "header": "../x.h", "install": "a::install" }]),
+                "C++ function",
+            ),
+            (
+                json!([{ "header": "x.h\"\n#include <y", "install": "a::install" }]),
+                "C++ function",
+            ),
+            (json!([{ "header": "x.h" }]), "install is required"),
+        ] {
+            install(
+                &root,
+                "@c9up/orbit",
+                json!({ "reamNative": { "android": { "jsi": jsi } } }),
+            );
+            let got = native_packages(&root).unwrap_err();
+            assert!(got.contains(error), "{got}");
+        }
+        // React Native's TurboModules: named, with what replaces them.
+        for gone in [
+            json!({ "specs": "specs" }),
+            json!({ "android": { "cxxModules": [{ "name": "NativeOrbit", "header": "NativeOrbit.h" }] } }),
+        ] {
+            install(&root, "@c9up/orbit", json!({ "reamNative": gone }));
+            let got = native_packages(&root).unwrap_err();
+            assert!(got.contains("reamNative.android.jsi"), "{got}");
+        }
     }
 
     #[test]
@@ -2587,23 +2535,33 @@ mod tests {
     fn generates_the_android_project_from_the_config_and_the_natives() {
         let root = project("generate");
         let orbit = root.join("node_modules/@c9up/orbit");
-        std::fs::create_dir_all(orbit.join("specs")).unwrap();
-        std::fs::write(orbit.join("specs/NativeOrbit.ts"), "export {}").unwrap();
+        install(
+            &root,
+            "hermes-compiler",
+            json!({ "version": "250829098.0.17" }),
+        );
         let natives = vec![
             NativePackage {
+                name: "@c9up/atom".into(),
+                cmake: Some((
+                    root.join("node_modules/@c9up/atom/android/atom.cmake"),
+                    "atom_link".into(),
+                )),
+                jsi: vec![JsiInstall {
+                    header: "atom_jsi.h".into(),
+                    install: "atom::install".into(),
+                }],
+                ..NativePackage::default()
+            },
+            NativePackage {
                 name: "@c9up/orbit".into(),
-                specs: Some(orbit.join("specs")),
                 rust: vec![(
                     orbit.join("crates/orbit-host/Cargo.toml"),
                     "orbit_host".into(),
                 )],
                 java: Some(orbit.join("android/src/main/java")),
-                cmake: Some((orbit.join("android/orbit.cmake"), "orbit_link".into())),
-                cxx_modules: vec![CxxModule {
-                    name: "NativeOrbit".into(),
-                    header: "NativeOrbit.h".into(),
-                }],
-                initializer: Some("com.c9up.orbit.OrbitHost.start".into()),
+                cmake: Some((orbit.join("android/orbit.cmake"), "orbit_host_link".into())),
+                initializer: Some("com.c9up.orbit.Probe.start".into()),
                 gradle: Some(orbit.join("android")),
                 ..NativePackage::default()
             },
@@ -2634,22 +2592,44 @@ mod tests {
             css: None,
             assets: None,
         };
-        let layout = Layout {
-            root: root.clone(),
-            ream: root.join(".ream"),
-            android: root.join(".ream/android"),
-            rust: root.join(".ream/rust"),
-            node_modules: root.join("node_modules"),
-            community_cli: None,
-            workspace: root.clone(),
-        };
+        let layout = layout_at(&root);
+        // What a build on React Native left: gone with the next generation.
+        std::fs::create_dir_all(layout.android.join("specs")).unwrap();
+        std::fs::write(layout.ream.join("metro.config.cjs"), "").unwrap();
         generate(&layout, &config, &natives, "27.1.12297006").unwrap();
+        assert!(!layout.android.join("specs").exists());
+        assert!(!layout.ream.join("metro.config.cjs").exists());
         let read = |p: &str| std::fs::read_to_string(layout.android.join(p)).unwrap();
         let app = read("app/build.gradle");
         assert!(app.contains("applicationId \"ch.c9up.tessel\""));
         let main = read("app/src/main/java/ch/c9up/tessel/MainApplication.kt");
-        let hook = main.find("com.c9up.orbit.OrbitHost.start(this)").unwrap();
-        assert!(hook < main.find("loadReactNative(this)").unwrap());
+        // No React Native anywhere in the project.
+        for file in [
+            "settings.gradle",
+            "build.gradle",
+            "gradle.properties",
+            "app/build.gradle",
+            "app/src/main/java/ch/c9up/tessel/MainApplication.kt",
+            "app/src/main/java/ch/c9up/tessel/MainActivity.kt",
+            "app/src/main/jni/CMakeLists.txt",
+        ] {
+            let text = read(file).to_lowercase();
+            assert!(!text.contains("react"), "{file}:\n{text}");
+        }
+        // Hermes from Maven, the compiler's release; the ABIs the config names.
+        assert!(
+            app.contains("implementation(\"com.facebook.hermes:hermes-android:250829098.0.17\")")
+        );
+        assert!(app.contains("abiFilters \"arm64-v8a\""));
+        assert!(app.contains("prefab true"));
+        assert!(app.contains("noCompress += [\"hbc\"]"));
+        // The JS starts from the Application, after the packages' hooks.
+        let hook = main.find("com.c9up.orbit.Probe.start(this)").unwrap();
+        let start = main.find("JsHost.start(").unwrap();
+        assert!(hook < start);
+        assert!(main.contains("file = null,"), "{main}");
+        assert!(main
+            .contains("if (BuildConfig.DEBUG) \"http://localhost:8081/index.bundle\" else null"));
         assert!(app.contains("versionCode 7"));
         assert!(app.contains("android/src/main/java\""));
         assert!(app.contains("REAM_RUST_DIR="));
@@ -2657,30 +2637,27 @@ mod tests {
         assert!(app.contains("System.getenv(\"REAM_ANDROID_STORE_PASSWORD\")"));
         assert!(read("app/src/main/AndroidManifest.xml").contains("android.permission.CAMERA"));
         assert!(read("app/src/main/res/values/strings.xml").contains("Tessel &amp; co"));
+        assert!(
+            read("app/src/main/res/values-night/styles.xml").contains("DeviceDefault.NoActionBar")
+        );
         let activity = read("app/src/main/java/ch/c9up/tessel/MainActivity.kt");
         assert!(activity.starts_with("// Generated"));
-        // The launcher is exported: any app can start it with extras, so none
-        // reaches the root component (React Native's default, no launch props).
-        assert!(!activity.contains("getLaunchOptions"), "{activity}");
-        assert!(!activity.contains("intent.extras"), "{activity}");
-        assert!(activity.contains(
-            "override fun createReactActivityDelegate(): ReactActivityDelegate =\n    DefaultReactActivityDelegate(this, mainComponentName, fabricEnabled)\n"
-        ));
-        // orbit's views replace React Native's root view (story 04-03 of orbit).
         assert!(
-            activity.contains("setContentView(OrbitHost.attach(this))"),
+            activity.contains("class MainActivity : OrbitActivity()"),
             "{activity}"
         );
-        assert!(!activity.contains("addContentView"), "{activity}");
+        // Each package's CMake, then its JSI functions in the app's library.
         let cmake = read("app/src/main/jni/CMakeLists.txt");
-        assert!(cmake.contains("orbit.cmake\")\norbit_link(${CMAKE_PROJECT_NAME})"));
-        let onload = read("app/src/main/jni/OnLoad.cpp");
-        assert!(onload.contains("#include <NativeOrbit.h>"));
-        assert!(onload.contains("std::make_shared<NativeOrbit>(jsInvoker)"));
-        assert!(read("specs/NativeOrbit.ts").contains("export"));
-        assert!(read("app/src/main/java/ch/c9up/tessel/MainApplication.kt")
-            .contains("jsMainModulePath = \"mobile/index\""));
-        assert!(read("gradle.properties").contains("reactNativeArchitectures=arm64-v8a"));
+        assert!(cmake.contains("orbit.cmake\")\norbit_host_link(${CMAKE_PROJECT_NAME})"));
+        assert!(cmake.contains("atom.cmake\")\natom_link(${CMAKE_PROJECT_NAME})"));
+        let installs = read("app/src/main/jni/orbit_app.cpp");
+        assert!(installs.contains("#include <atom_jsi.h>"), "{installs}");
+        assert!(
+            installs
+                .contains("void installApp(facebook::jsi::Runtime& rt) {\n  atom::install(rt);\n"),
+            "{installs}"
+        );
+        assert!(layout.ream.join("bundle.mjs").is_file());
         // The packages' Android libraries, under the names their own
         // build.gradle use for each other (`project(":c9up-orbit")`).
         let settings = read("settings.gradle");
@@ -2694,21 +2671,11 @@ mod tests {
             "{settings}"
         );
         assert!(app.contains("    implementation project(\":c9up-orbit\")\n    implementation project(\":c9up-orbit-clipboard\")\n"), "{app}");
-        // Their modules, registered before React Native loads.
+        // Their modules, registered before the JS starts.
         let register = main
             .find("com.c9up.orbit.modules.OrbitModules.register(\"OrbitClipboard\") { com.c9up.orbit.clipboard.OrbitClipboardModule(it) }")
             .unwrap();
-        assert!(hook < register && register < main.find("loadReactNative(this)").unwrap());
-        // orbit's registry is ready before React Native starts the JS.
-        assert!(
-            activity.find("OrbitHost.init()").unwrap()
-                < activity.find("super.onCreate(savedInstanceState)").unwrap()
-        );
-        // What the modules start from the activity comes back to them.
-        assert!(activity.contains("OrbitModules.onActivityResult(requestCode, resultCode, data)"));
-        assert!(activity.contains(
-            "OrbitModules.onRequestPermissionsResult(requestCode, permissions, grantResults)"
-        ));
+        assert!(hook < register && register < start);
         assert!(!app.contains("{{"));
         assert!(!settings.contains("{{"));
         assert!(!main.contains("{{"));
@@ -2832,18 +2799,14 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_version_follows_react_native_and_the_native_packages() {
+    fn the_runtime_version_follows_hermes_and_the_native_packages() {
         let root = temp("runtime");
-        let layout = Layout {
-            root: root.clone(),
-            ream: root.join(".ream"),
-            android: root.join(".ream/android"),
-            rust: root.join(".ream/rust"),
-            node_modules: root.join("node_modules"),
-            community_cli: None,
-            workspace: root.clone(),
+        let layout = layout_at(&root);
+        let hermes = |version: &str| {
+            install(&root, "@c9up/orbit", json!({}));
+            install(&root, "hermes-compiler", json!({ "version": version }));
         };
-        install(&root, "react-native", json!({ "version": "0.87.1" }));
+        hermes("250829098.0.17");
         let native = |name: &str, version: &str| NativePackage {
             name: name.into(),
             version: version.into(),
@@ -2878,7 +2841,8 @@ mod tests {
                 ]
             )
         );
-        install(&root, "react-native", json!({ "version": "0.88.0" }));
+        // Another Hermes: another bytecode format, so another runtime.
+        hermes("250829098.0.18");
         assert_ne!(
             a,
             runtime_version(
@@ -2894,16 +2858,7 @@ mod tests {
     #[test]
     fn wires_the_package_that_picks_the_bundle_and_writes_the_update_config() {
         let root = project("provider");
-        install(&root, "react-native", json!({ "version": "0.87.1" }));
-        let layout = Layout {
-            root: root.clone(),
-            ream: root.join(".ream"),
-            android: root.join(".ream/android"),
-            rust: root.join(".ream/rust"),
-            node_modules: root.join("node_modules"),
-            community_cli: None,
-            workspace: root.clone(),
-        };
+        let layout = layout_at(&root);
         let orbit = NativePackage {
             name: "@c9up/orbit".into(),
             ..NativePackage::default()
@@ -2931,7 +2886,7 @@ mod tests {
         )
         .unwrap();
         assert!(app.contains(
-            "jsBundleFilePath = com.c9up.robledo.Robledo.bundleFile(applicationContext).takeUnless { BuildConfig.DEBUG }"
+            "file = com.c9up.robledo.Robledo.bundleFile(this).takeUnless { BuildConfig.DEBUG },"
         ));
         let written: Value = serde_json::from_str(
             &std::fs::read_to_string(layout.android.join("app/src/main/assets/ream-updates.json"))

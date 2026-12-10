@@ -275,10 +275,10 @@ enum Commands {
     },
 
     /// Build, install and start the app on an Android device; a debug build
-    /// loads its JS from Metro, which this then serves
+    /// loads its JS from the server this then runs, and reloads on a change
     #[command(name = "android:run")]
     AndroidRun {
-        /// A release build, signed with the app's keystore, without Metro
+        /// A release build, signed with the app's keystore, its JS in the APK
         #[arg(long, default_value_t = false)]
         release: bool,
         /// The device's serial (adb devices); needed when several are attached

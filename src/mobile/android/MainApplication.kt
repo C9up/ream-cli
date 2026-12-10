@@ -2,27 +2,22 @@
 package {{id}}
 
 import android.app.Application
-import com.facebook.react.PackageList
-import com.facebook.react.ReactApplication
-import com.facebook.react.ReactHost
-import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
-import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
+import com.c9up.orbit.host.JsHost
 
-class MainApplication : Application(), ReactApplication {
-  override val reactHost: ReactHost by lazy {
-    getDefaultReactHost(
-      context = applicationContext,
-      packageList = PackageList(this).packages,
-      // The entry Metro serves in a debug build (reamrc.ts's mobile.entry).
-      jsMainModulePath = "{{mainModule}}",
-{{bundleFile}}    )
-  }
-
+class MainApplication : Application() {
   override fun onCreate() {
     super.onCreate()
     // Native packages' start hooks (their reamNative.android.initializer).
 {{initializers}}    // Their native modules (reamNative.android.modules), which JS reaches
     // through orbit's registry (@c9up/orbit/modules).
-{{modules}}    loadReactNative(this)
+{{modules}}    // The JS starts now, while Android creates the activity: a debug build
+    // fetches it from `ream android:run`'s server (the APK's own if none
+    // answers), a release build runs the APK's bytecode{{bundleNote}}.
+    JsHost.start(
+      this,
+      "appmodules",
+      file = {{bundleFile}},
+      devServer = if (BuildConfig.DEBUG) "http://localhost:8081/index.bundle" else null,
+    )
   }
 }
