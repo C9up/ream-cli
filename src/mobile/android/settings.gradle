@@ -17,4 +17,5 @@ extensions.configure(com.facebook.react.ReactSettingsExtension) { ex ->
 }
 rootProject.name = "{{gradleName}}"
 include ":app"
-includeBuild("{{nodeModules}}/@react-native/gradle-plugin")
+// The native packages' Android libraries (their `reamNative.android.gradle`).
+{{gradleIncludes}}includeBuild("{{nodeModules}}/@react-native/gradle-plugin")

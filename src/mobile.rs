@@ -497,6 +497,14 @@ pub struct NativePackage {
     /// (Cargo.toml, library name)
     pub rust: Vec<(PathBuf, String)>,
     pub java: Option<PathBuf>,
+    /// The package's Android library (`reamNative.android.gradle`, a
+    /// directory holding a `build.gradle`): the app includes it as the
+    /// Gradle project [gradle_project] names and depends on it.
+    pub gradle: Option<PathBuf>,
+    /// The native modules it registers in orbit's registry
+    /// (`reamNative.android.modules`, JS name to Kotlin class), created by
+    /// the generated `MainApplication`.
+    pub modules: Vec<(String, String)>,
     /// (CMake file, the function that links it into a target)
     pub cmake: Option<(PathBuf, String)>,
     pub cxx_modules: Vec<CxxModule>,
@@ -550,6 +558,32 @@ fn static_method(package: &str, what: &str, value: String) -> Result<String, Str
     Ok(value)
 }
 
+/// The Gradle project a package's Android library is included as:
+/// `@c9up/orbit-clipboard` is `:c9up-orbit-clipboard`. A package's library
+/// names orbit's (`project(":c9up-orbit")`) the same way.
+pub fn gradle_project(package: &str) -> String {
+    format!(":{}", package.trim_start_matches('@').replace('/', "-"))
+}
+
+/// A Kotlin class a package names for the app to create: written into the
+/// generated Kotlin, so nothing but identifiers, with a package.
+fn qualified_class(package: &str, value: &str) -> Result<(), String> {
+    let identifier = |s: &str| {
+        let mut chars = s.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| identifier(p)) {
+        return Err(format!(
+            "{package}: reamNative.android.modules {value:?} is not package.Class"
+        ));
+    }
+    Ok(())
+}
+
 fn native_of(name: &str, root: &Path, pkg: &Value) -> Result<Option<NativePackage>, String> {
     let Some(native) = pkg.get("reamNative") else {
         return Ok(None);
@@ -588,6 +622,37 @@ fn native_of(name: &str, root: &Path, pkg: &Value) -> Result<Option<NativePackag
     if let Some(android) = native.get("android") {
         if let Some(java) = text(android, "java") {
             out.java = Some(inside(root, &java, "android.java", name)?);
+        }
+        if let Some(gradle) = text(android, "gradle") {
+            let dir = inside(root, &gradle, "android.gradle", name)?;
+            if gradle_project(name)
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || "-_.:".contains(c)))
+            {
+                return Err(format!(
+                    "{name}: its name cannot name a Gradle project (reamNative.android.gradle)"
+                ));
+            }
+            out.gradle = Some(dir);
+        }
+        if let Some(modules) = android.get("modules") {
+            let modules = modules.as_object().ok_or_else(|| {
+                format!("{name}: reamNative.android.modules must map JS names to Kotlin classes")
+            })?;
+            for (module, class) in modules {
+                let class = class.as_str().unwrap_or_default();
+                if module.is_empty()
+                    || !module
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(format!(
+                        "{name}: reamNative.android.modules {module:?} is not a module name"
+                    ));
+                }
+                qualified_class(name, class)?;
+                out.modules.push((module.clone(), class.to_string()));
+            }
         }
         if let Some(cmake) = android.get("cmake") {
             let file = text(cmake, "file")
@@ -1003,6 +1068,47 @@ pub fn generate(
             "            signingConfig signingConfigs.release\n".to_string(),
         )
     });
+    // Every module name once: JS reaches a module by its name alone.
+    let mut names = HashSet::new();
+    for (package, module) in natives
+        .iter()
+        .flat_map(|n| n.modules.iter().map(move |(m, _)| (&n.name, m)))
+    {
+        if !names.insert(module) {
+            return Err(format!(
+                "Two packages register the native module {module:?} ({package} is one): keep one"
+            ));
+        }
+    }
+    let modules = natives
+        .iter()
+        .flat_map(|n| {
+            n.modules.iter().map(move |(module, class)| {
+                format!(
+                    "    // {}\n    com.c9up.orbit.modules.OrbitModules.register(\"{module}\") {{ {class}(it) }}\n",
+                    n.name
+                )
+            })
+        })
+        .collect::<String>();
+    let libraries: Vec<(String, String)> = natives
+        .iter()
+        .filter_map(|n| {
+            n.gradle
+                .as_ref()
+                .map(|dir| (gradle_project(&n.name), gradle_path(dir)))
+        })
+        .collect();
+    let gradle_includes = libraries
+        .iter()
+        .map(|(project, dir)| {
+            format!("include \"{project}\"\nproject(\"{project}\").projectDir = file(\"{dir}\")\n")
+        })
+        .collect::<String>();
+    let gradle_deps = libraries
+        .iter()
+        .map(|(project, _)| format!("    implementation project(\"{project}\")\n"))
+        .collect::<String>();
     let java_dirs = natives
         .iter()
         .filter_map(|n| n.java.as_ref())
@@ -1042,6 +1148,9 @@ pub fn generate(
         ),
         ("metroConfig", gradle_path(&layout.ream.join("metro.config.cjs"))),
         ("javaDirs", java_dirs),
+        ("gradleIncludes", gradle_includes),
+        ("gradleDeps", gradle_deps),
+        ("modules", modules),
         ("rustDir", gradle_path(&layout.rust)),
         ("releaseSigning", release.as_ref().map(|r| r.0.clone()).unwrap_or_default()),
         ("releaseSigningUse", release.map(|r| r.1).unwrap_or_default()),
@@ -2412,27 +2521,102 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_packages_android_library_and_modules() {
+        let root = temp("modules");
+        std::fs::write(
+            root.join("package.json"),
+            json!({ "dependencies": { "@c9up/orbit-clipboard": "1" } }).to_string(),
+        )
+        .unwrap();
+        install(
+            &root,
+            "@c9up/orbit-clipboard",
+            json!({ "reamNative": { "android": { "gradle": "android",
+                "modules": { "OrbitClipboard": "com.c9up.orbit.clipboard.OrbitClipboardModule" } } } }),
+        );
+        let natives = native_packages(&root).unwrap();
+        let clipboard = &natives[0];
+        assert!(clipboard
+            .gradle
+            .as_ref()
+            .unwrap()
+            .ends_with("node_modules/@c9up/orbit-clipboard/android"));
+        assert_eq!(
+            clipboard.modules,
+            vec![(
+                "OrbitClipboard".to_string(),
+                "com.c9up.orbit.clipboard.OrbitClipboardModule".to_string()
+            )]
+        );
+        assert_eq!(
+            gradle_project("@c9up/orbit-clipboard"),
+            ":c9up-orbit-clipboard"
+        );
+        assert_eq!(gradle_project("plain"), ":plain");
+        for (modules, error) in [
+            (
+                json!({ "OrbitClipboard": "Clip(); evil" }),
+                "is not package.Class",
+            ),
+            (json!({ "OrbitClipboard": "Clip" }), "is not package.Class"),
+            (
+                json!({ "Orbit Clipboard": "a.Clip" }),
+                "is not a module name",
+            ),
+            (json!(["a.Clip"]), "must map JS names"),
+        ] {
+            install(
+                &root,
+                "@c9up/orbit-clipboard",
+                json!({ "reamNative": { "android": { "modules": modules } } }),
+            );
+            let got = native_packages(&root).unwrap_err();
+            assert!(got.contains(error), "{got}");
+        }
+        install(
+            &root,
+            "@c9up/orbit-clipboard",
+            json!({ "reamNative": { "android": { "gradle": "../elsewhere" } } }),
+        );
+        assert!(native_packages(&root)
+            .unwrap_err()
+            .contains("inside the package"));
+    }
+
+    #[test]
     fn generates_the_android_project_from_the_config_and_the_natives() {
         let root = project("generate");
         let orbit = root.join("node_modules/@c9up/orbit");
         std::fs::create_dir_all(orbit.join("specs")).unwrap();
         std::fs::write(orbit.join("specs/NativeOrbit.ts"), "export {}").unwrap();
-        let natives = vec![NativePackage {
-            name: "@c9up/orbit".into(),
-            specs: Some(orbit.join("specs")),
-            rust: vec![(
-                orbit.join("crates/orbit-host/Cargo.toml"),
-                "orbit_host".into(),
-            )],
-            java: Some(orbit.join("android/src/main/java")),
-            cmake: Some((orbit.join("android/orbit.cmake"), "orbit_link".into())),
-            cxx_modules: vec![CxxModule {
-                name: "NativeOrbit".into(),
-                header: "NativeOrbit.h".into(),
-            }],
-            initializer: Some("com.c9up.orbit.OrbitHost.start".into()),
-            ..NativePackage::default()
-        }];
+        let natives = vec![
+            NativePackage {
+                name: "@c9up/orbit".into(),
+                specs: Some(orbit.join("specs")),
+                rust: vec![(
+                    orbit.join("crates/orbit-host/Cargo.toml"),
+                    "orbit_host".into(),
+                )],
+                java: Some(orbit.join("android/src/main/java")),
+                cmake: Some((orbit.join("android/orbit.cmake"), "orbit_link".into())),
+                cxx_modules: vec![CxxModule {
+                    name: "NativeOrbit".into(),
+                    header: "NativeOrbit.h".into(),
+                }],
+                initializer: Some("com.c9up.orbit.OrbitHost.start".into()),
+                gradle: Some(orbit.join("android")),
+                ..NativePackage::default()
+            },
+            NativePackage {
+                name: "@c9up/orbit-clipboard".into(),
+                gradle: Some(root.join("node_modules/@c9up/orbit-clipboard/android")),
+                modules: vec![(
+                    "OrbitClipboard".into(),
+                    "com.c9up.orbit.clipboard.OrbitClipboardModule".into(),
+                )],
+                ..NativePackage::default()
+            },
+        ];
         let config = MobileConfig {
             name: "Tessel & co".into(),
             id: "ch.c9up.tessel".into(),
@@ -2483,7 +2667,10 @@ mod tests {
             "override fun createReactActivityDelegate(): ReactActivityDelegate =\n    DefaultReactActivityDelegate(this, mainComponentName, fabricEnabled)\n"
         ));
         // orbit's views replace React Native's root view (story 04-03 of orbit).
-        assert!(activity.contains("setContentView(OrbitHost.attach(this))"), "{activity}");
+        assert!(
+            activity.contains("setContentView(OrbitHost.attach(this))"),
+            "{activity}"
+        );
         assert!(!activity.contains("addContentView"), "{activity}");
         let cmake = read("app/src/main/jni/CMakeLists.txt");
         assert!(cmake.contains("orbit.cmake\")\norbit_link(${CMAKE_PROJECT_NAME})"));
@@ -2494,7 +2681,54 @@ mod tests {
         assert!(read("app/src/main/java/ch/c9up/tessel/MainApplication.kt")
             .contains("jsMainModulePath = \"mobile/index\""));
         assert!(read("gradle.properties").contains("reactNativeArchitectures=arm64-v8a"));
+        // The packages' Android libraries, under the names their own
+        // build.gradle use for each other (`project(":c9up-orbit")`).
+        let settings = read("settings.gradle");
+        assert!(
+            settings
+                .contains("include \":c9up-orbit\"\nproject(\":c9up-orbit\").projectDir = file(\""),
+            "{settings}"
+        );
+        assert!(
+            settings.contains("node_modules/@c9up/orbit-clipboard/android\")"),
+            "{settings}"
+        );
+        assert!(app.contains("    implementation project(\":c9up-orbit\")\n    implementation project(\":c9up-orbit-clipboard\")\n"), "{app}");
+        // Their modules, registered before React Native loads.
+        let register = main
+            .find("com.c9up.orbit.modules.OrbitModules.register(\"OrbitClipboard\") { com.c9up.orbit.clipboard.OrbitClipboardModule(it) }")
+            .unwrap();
+        assert!(hook < register && register < main.find("loadReactNative(this)").unwrap());
+        // orbit's registry is ready before React Native starts the JS.
+        assert!(
+            activity.find("OrbitHost.init()").unwrap()
+                < activity.find("super.onCreate(savedInstanceState)").unwrap()
+        );
+        // What the modules start from the activity comes back to them.
+        assert!(activity.contains("OrbitModules.onActivityResult(requestCode, resultCode, data)"));
+        assert!(activity.contains(
+            "OrbitModules.onRequestPermissionsResult(requestCode, permissions, grantResults)"
+        ));
         assert!(!app.contains("{{"));
+        assert!(!settings.contains("{{"));
+        assert!(!main.contains("{{"));
+        // One name, one module: JS reaches a module by its name alone.
+        let clipboard = |name: &str| NativePackage {
+            name: name.into(),
+            modules: vec![("OrbitClipboard".into(), "x.Clip".into())],
+            ..NativePackage::default()
+        };
+        let twice = vec![
+            NativePackage {
+                name: "@c9up/orbit".into(),
+                ..NativePackage::default()
+            },
+            clipboard("@c9up/orbit-clipboard"),
+            clipboard("other-clipboard"),
+        ];
+        assert!(generate(&layout, &config, &twice, "27.1.12297006")
+            .unwrap_err()
+            .contains("native module \"OrbitClipboard\""));
         // Unchanged inputs leave the files alone (Gradle's up-to-date checks).
         let before = std::fs::metadata(layout.android.join("app/build.gradle"))
             .unwrap()

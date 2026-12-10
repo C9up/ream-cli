@@ -21,6 +21,8 @@ class MainApplication : Application(), ReactApplication {
   override fun onCreate() {
     super.onCreate()
     // Native packages' start hooks (their reamNative.android.initializer).
-{{initializers}}    loadReactNative(this)
+{{initializers}}    // Their native modules (reamNative.android.modules), which JS reaches
+    // through orbit's registry (@c9up/orbit/modules).
+{{modules}}    loadReactNative(this)
   }
 }
