@@ -2,8 +2,6 @@
 package {{id}}
 
 import android.os.Bundle
-import android.view.ViewGroup
-import android.widget.FrameLayout
 import com.c9up.orbit.OrbitHost
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
@@ -16,10 +14,12 @@ class MainActivity : ReactActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    addContentView(
-      OrbitHost.attach(this),
-      FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-    )
+    // orbit's views replace React Native's root view, which shows nothing:
+    // left in the window, its global layout listener called system_server
+    // (visible frame, rotation, dimensions) on every layout pass of orbit's
+    // views, up to 27 ms in the first frame with content. The surface keeps
+    // running the JS app without it.
+    setContentView(OrbitHost.attach(this))
   }
 
   // No launch props: the activity is exported (it is the launcher), so any app

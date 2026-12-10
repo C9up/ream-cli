@@ -2482,6 +2482,9 @@ mod tests {
         assert!(activity.contains(
             "override fun createReactActivityDelegate(): ReactActivityDelegate =\n    DefaultReactActivityDelegate(this, mainComponentName, fabricEnabled)\n"
         ));
+        // orbit's views replace React Native's root view (story 04-03 of orbit).
+        assert!(activity.contains("setContentView(OrbitHost.attach(this))"), "{activity}");
+        assert!(!activity.contains("addContentView"), "{activity}");
         let cmake = read("app/src/main/jni/CMakeLists.txt");
         assert!(cmake.contains("orbit.cmake\")\norbit_link(${CMAKE_PROJECT_NAME})"));
         let onload = read("app/src/main/jni/OnLoad.cpp");
