@@ -278,13 +278,22 @@ const OWN_ASSETS: [&str; 1] = ["ream-updates.json"];
 /// starting with `_` (aapt's default ignore pattern): a hidden file is
 /// skipped, a `_` folder refused, so a missing asset is never a surprise
 /// at run time.
+///
+/// A link, the folder itself included, is followed only to a file or folder
+/// of the app: each one is resolved once, the copy reads what it resolved to,
+/// and a link out of the app or back to a folder it is in is refused.
 fn app_assets(root: &Path, config: &MobileConfig, dir: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     if let Some(assets) = &config.assets {
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", root.display()))?;
         let from = root.join(assets);
-        collect_assets(&from, &from, &mut files)?;
+        let real = resolve_inside(&root, &from, &from)?;
+        let mut open = vec![real.clone()];
+        collect_assets(&root, &from, Path::new(""), &real, &mut open, &mut files)?;
         for own in OWN_ASSETS {
-            if files.iter().any(|f| f == Path::new(own)) {
+            if files.iter().any(|(name, _)| name == Path::new(own)) {
                 return Err(format!(
                     "mobile.assets: {} clashes with the file ream-cli writes in the APK's assets: rename it",
                     assets.join(own).display()
@@ -292,52 +301,84 @@ fn app_assets(root: &Path, config: &MobileConfig, dir: &Path) -> Result<(), Stri
             }
         }
     }
-    let keep: HashSet<PathBuf> = files.iter().cloned().collect();
+    let keep: HashSet<PathBuf> = files.iter().map(|(name, _)| name.clone()).collect();
     remove_stale_assets(dir, dir, &keep)?;
-    if let Some(assets) = &config.assets {
-        let from = root.join(assets);
-        for file in &files {
-            let target = dir.join(file);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
-            let source = from.join(file);
-            if !same_file_contents(&source, &target) {
-                std::fs::copy(&source, &target)
-                    .map_err(|e| format!("{}: {e}", source.display()))?;
-            }
+    for (name, source) in &files {
+        let target = dir.join(name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        if !same_file_contents(source, &target) {
+            std::fs::copy(source, &target).map_err(|e| format!("{}: {e}", source.display()))?;
         }
     }
     Ok(())
 }
 
-/// Every file under `dir`, relative to `base`, in a stable order.
-fn collect_assets(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries = std::fs::read_dir(dir)
+/// `path` with every link resolved, refused unless it is inside `root`
+/// (canonical). `shown` is the path as the app names it, for the message.
+fn resolve_inside(root: &Path, path: &Path, shown: &Path) -> Result<PathBuf, String> {
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", shown.display()))?;
+    if !real.starts_with(root) {
+        return Err(format!(
+            "mobile.assets: {} resolves to {}, outside the app: a link is followed only to a file or folder of the app",
+            shown.display(),
+            real.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// Every file of the folder `real` (canonical), which the app names
+/// `from/relative`: its path in the APK's assets and the canonical file it
+/// resolves to, in a stable order. `open` holds the canonical folders being
+/// walked, outermost first: a link back to one of them is a cycle.
+fn collect_assets(
+    root: &Path,
+    from: &Path,
+    relative: &Path,
+    real: &Path,
+    open: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let dir = from.join(relative);
+    let mut entries = std::fs::read_dir(real)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.') {
+        let label = name.to_string_lossy();
+        if label.starts_with('.') {
             continue;
         }
-        let path = entry.path();
-        // Followed: a link to a file or a folder is copied as what it names.
-        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = dir.join(&name);
+        // Followed: a link to a file or a folder of the app is copied as what
+        // it names.
+        let target = resolve_inside(root, &entry.path(), &path)?;
+        let meta = std::fs::metadata(&target).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.is_dir() {
-            if name.starts_with('_') {
+            if label.starts_with('_') {
                 return Err(format!(
                     "mobile.assets: Android leaves out a folder whose name starts with _ ({}): rename it",
                     path.display()
                 ));
             }
-            collect_assets(base, &path, files)?;
+            if open.contains(&target) {
+                return Err(format!(
+                    "mobile.assets: {} links back to {}, a folder it is in: the copy would never end",
+                    path.display(),
+                    target.display()
+                ));
+            }
+            open.push(target.clone());
+            collect_assets(root, from, &relative.join(&name), &target, open, files)?;
+            open.pop();
         } else if meta.is_file() {
-            files.push(path.strip_prefix(base).unwrap_or(&path).to_path_buf());
+            files.push((relative.join(&name), target));
         }
     }
     Ok(())
@@ -2193,6 +2234,74 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("ream-updates.json")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mobile_assets_follows_a_link_only_inside_the_app() {
+        use std::os::unix::fs::symlink;
+        let root = project("asset-links");
+        let outside = temp("asset-links-outside");
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let from = root.join("art");
+        std::fs::create_dir_all(from.join("sounds")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/logo.png"), b"logo").unwrap();
+        let config = |assets: &str| {
+            parse_config(
+                &json!({ "mobile": { "name": "A", "id": "ch.c9up.a", "entry": "mobile/index.ts", "assets": assets } }),
+                &root,
+            )
+            .unwrap()
+        };
+        let art = config("art");
+        let dir = root.join(".ream/android/app/src/main/assets");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A link to a file or a folder of the app is copied as what it names.
+        symlink(root.join("shared/logo.png"), from.join("logo.png")).unwrap();
+        symlink(root.join("shared"), from.join("shared")).unwrap();
+        app_assets(&root, &art, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("logo.png")).unwrap(), b"logo");
+        assert_eq!(std::fs::read(dir.join("shared/logo.png")).unwrap(), b"logo");
+
+        // A link to a file out of the app is refused, by name.
+        symlink(outside.join("secret.txt"), from.join("secret.txt")).unwrap();
+        let file = app_assets(&root, &art, &dir).unwrap_err();
+        assert!(
+            file.contains("art/secret.txt") && file.contains("outside the app"),
+            "{file}"
+        );
+        assert!(!dir.join("secret.txt").exists());
+        std::fs::remove_file(from.join("secret.txt")).unwrap();
+
+        // So is a link to a folder out of the app.
+        symlink(&outside, from.join("leak")).unwrap();
+        let folder = app_assets(&root, &art, &dir).unwrap_err();
+        assert!(
+            folder.contains("art/leak") && folder.contains("outside the app"),
+            "{folder}"
+        );
+        assert!(!dir.join("leak").exists());
+        std::fs::remove_file(from.join("leak")).unwrap();
+
+        // A link back to a folder it is in is a cycle, named as one.
+        symlink(&from, from.join("sounds/loop")).unwrap();
+        let cycle = app_assets(&root, &art, &dir).unwrap_err();
+        assert!(
+            cycle.contains("sounds/loop") && cycle.contains("links back"),
+            "{cycle}"
+        );
+        std::fs::remove_file(from.join("sounds/loop")).unwrap();
+
+        // The folder mobile.assets names may not be a link out of the app either.
+        symlink(&outside, root.join("elsewhere")).unwrap();
+        let linked = app_assets(&root, &config("elsewhere"), &dir).unwrap_err();
+        assert!(
+            linked.contains("elsewhere") && linked.contains("outside the app"),
+            "{linked}"
+        );
+        assert!(!dir.join("secret.txt").exists());
     }
 
     #[test]
