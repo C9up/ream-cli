@@ -63,6 +63,9 @@ pub struct MobileConfig {
     pub updates: Option<Updates>,
     /// The app's Tailwind entry for the phone (`mobile.css`); see `styles`.
     pub css: Option<PathBuf>,
+    /// A folder of the app copied into the APK's assets (`mobile.assets`):
+    /// `asset:` images and orbit-audio's sounds; see `app_assets`.
+    pub assets: Option<PathBuf>,
 }
 
 fn string(value: &Value, key: &str) -> Result<Option<String>, String> {
@@ -226,6 +229,25 @@ pub fn parse_config(rc: &Value, root: &Path) -> Result<MobileConfig, String> {
             return Err(format!("mobile.css {} does not exist", css.display()));
         }
     }
+    let assets = string(mobile, "assets")?.map(PathBuf::from);
+    if let Some(assets) = &assets {
+        if assets.is_absolute()
+            || assets
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "mobile.assets {} must be a folder inside the app",
+                assets.display()
+            ));
+        }
+        if !root.join(assets).is_dir() {
+            return Err(format!(
+                "mobile.assets {} is not a folder",
+                assets.display()
+            ));
+        }
+    }
     Ok(MobileConfig {
         name,
         id,
@@ -238,7 +260,124 @@ pub fn parse_config(rc: &Value, root: &Path) -> Result<MobileConfig, String> {
         signing,
         updates,
         css,
+        assets,
     })
+}
+
+/// The files ream-cli itself writes in the APK's assets: an app's folder may
+/// not hold them.
+const OWN_ASSETS: [&str; 1] = ["ream-updates.json"];
+
+/// Copy the app's `mobile.assets` folder into the APK's assets (`dir`), on
+/// every run: what is there from an earlier run and not in the folder any
+/// more is removed, so the APK holds the folder as it is now. ream-cli's own
+/// files (`OWN_ASSETS`) are kept, and a file of the folder that has one of
+/// their names is refused rather than written over.
+///
+/// Android's packager leaves out a name starting with `.` and a folder
+/// starting with `_` (aapt's default ignore pattern): a hidden file is
+/// skipped, a `_` folder refused, so a missing asset is never a surprise
+/// at run time.
+fn app_assets(root: &Path, config: &MobileConfig, dir: &Path) -> Result<(), String> {
+    let mut files = Vec::new();
+    if let Some(assets) = &config.assets {
+        let from = root.join(assets);
+        collect_assets(&from, &from, &mut files)?;
+        for own in OWN_ASSETS {
+            if files.iter().any(|f| f == Path::new(own)) {
+                return Err(format!(
+                    "mobile.assets: {} clashes with the file ream-cli writes in the APK's assets: rename it",
+                    assets.join(own).display()
+                ));
+            }
+        }
+    }
+    let keep: HashSet<PathBuf> = files.iter().cloned().collect();
+    remove_stale_assets(dir, dir, &keep)?;
+    if let Some(assets) = &config.assets {
+        let from = root.join(assets);
+        for file in &files {
+            let target = dir.join(file);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            let source = from.join(file);
+            if !same_file_contents(&source, &target) {
+                std::fs::copy(&source, &target)
+                    .map_err(|e| format!("{}: {e}", source.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every file under `dir`, relative to `base`, in a stable order.
+fn collect_assets(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        // Followed: a link to a file or a folder is copied as what it names.
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.is_dir() {
+            if name.starts_with('_') {
+                return Err(format!(
+                    "mobile.assets: Android leaves out a folder whose name starts with _ ({}): rename it",
+                    path.display()
+                ));
+            }
+            collect_assets(base, &path, files)?;
+        } else if meta.is_file() {
+            files.push(path.strip_prefix(base).unwrap_or(&path).to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Remove from the APK's assets what neither the app's folder nor ream-cli
+/// puts there now; a folder left empty goes too.
+fn remove_stale_assets(base: &Path, dir: &Path, keep: &HashSet<PathBuf>) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let relative = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_dir() {
+            remove_stale_assets(base, &path, keep)?;
+            if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none()) {
+                let _ = std::fs::remove_dir(&path);
+            }
+        } else if !keep.contains(&relative)
+            && !OWN_ASSETS.iter().any(|own| relative == Path::new(own))
+        {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `b` already holds `a`'s bytes: an unchanged file is not copied
+/// again, so Gradle sees nothing new to package.
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) if ma.len() == mb.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
 }
 
 /// An update server over https, or plain http to the computer the phone is
@@ -1002,6 +1141,7 @@ pub fn generate(
             let _ = std::fs::remove_file(&security);
         }
     }
+    app_assets(&layout.root, config, &main.join("assets"))?;
     // What the update package reads at the app's start (see @c9up/robledo).
     let updates_config = main.join("assets/ream-updates.json");
     match &config.updates {
@@ -1986,6 +2126,76 @@ mod tests {
     }
 
     #[test]
+    fn copies_the_app_s_assets_folder_into_the_apk_on_every_run() {
+        let root = project("assets");
+        let config = |assets: &str| {
+            parse_config(
+                &json!({ "mobile": { "name": "A", "id": "ch.c9up.a", "entry": "mobile/index.ts", "assets": assets } }),
+                &root,
+            )
+        };
+        assert!(config("../up").unwrap_err().contains("inside the app"));
+        assert!(config("nope").unwrap_err().contains("not a folder"));
+        let from = root.join("art");
+        std::fs::create_dir_all(from.join("sounds")).unwrap();
+        std::fs::create_dir_all(from.join("sprites/koala")).unwrap();
+        std::fs::write(from.join("sounds/purr.ogg"), b"purr").unwrap();
+        std::fs::write(from.join("sprites/koala/atlas.png"), b"png").unwrap();
+        std::fs::write(from.join(".DS_Store"), b"x").unwrap();
+        let config = config("art").unwrap();
+        assert_eq!(config.assets, Some(PathBuf::from("art")));
+        let dir = root.join(".ream/android/app/src/main/assets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ream-updates.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::write(dir.join("old/gone.wav"), b"old").unwrap();
+
+        app_assets(&root, &config, &dir).unwrap();
+        let read = |p: &str| std::fs::read(dir.join(p)).ok();
+        assert_eq!(read("sounds/purr.ogg"), Some(b"purr".to_vec()));
+        assert_eq!(read("sprites/koala/atlas.png"), Some(b"png".to_vec()));
+        // A hidden file stays out; ream-cli's own file stays in.
+        assert_eq!(read(".DS_Store"), None);
+        assert_eq!(read("ream-updates.json"), Some(b"{}".to_vec()));
+        // What an earlier run copied and the folder no longer has goes, folder included.
+        assert!(!dir.join("old").exists());
+
+        // A file removed from the folder leaves the APK; a changed one is copied again.
+        std::fs::remove_file(from.join("sounds/purr.ogg")).unwrap();
+        std::fs::write(from.join("sprites/koala/atlas.png"), b"png2").unwrap();
+        app_assets(&root, &config, &dir).unwrap();
+        assert!(!dir.join("sounds").exists());
+        assert_eq!(read("sprites/koala/atlas.png"), Some(b"png2".to_vec()));
+
+        // ream-cli's own file is never written over.
+        std::fs::write(from.join("ream-updates.json"), b"mine").unwrap();
+        let clash = app_assets(&root, &config, &dir).unwrap_err();
+        assert!(clash.contains("ream-updates.json"), "{clash}");
+        assert_eq!(read("ream-updates.json"), Some(b"{}".to_vec()));
+        std::fs::remove_file(from.join("ream-updates.json")).unwrap();
+
+        // A folder aapt would leave out is named, not silently dropped.
+        std::fs::create_dir_all(from.join("_drafts")).unwrap();
+        std::fs::write(from.join("_drafts/a.png"), b"a").unwrap();
+        assert!(app_assets(&root, &config, &dir)
+            .unwrap_err()
+            .contains("_drafts"));
+        std::fs::remove_file(from.join("_drafts/a.png")).unwrap();
+        std::fs::remove_dir(from.join("_drafts")).unwrap();
+
+        // Without mobile.assets, only ream-cli's own file is left.
+        let mut none = config;
+        none.assets = None;
+        app_assets(&root, &none, &dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("ream-updates.json")]);
+    }
+
+    #[test]
     fn styles_come_from_tailwind_or_an_empty_table_without_it() {
         let root = project("styles");
         assert!(base_css(&root, "mobile/app.css").contains("does not exist"));
@@ -2129,6 +2339,7 @@ mod tests {
             }),
             updates: None,
             css: None,
+            assets: None,
         };
         let layout = Layout {
             root: root.clone(),
