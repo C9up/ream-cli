@@ -108,83 +108,13 @@ exceptions = [
 [licenses.private]
 ignore = true
 
-# The other first-party crates without a `license` field ship inside packages
-# released under MIT (the repository's LICENSE and package.json say so).
-# warden-engine also reaches ream and the root workspace as a git dependency
-# pinned to a warden tag. The lasting fix is `license = "MIT"` in each of these
-# manifests; an entry here can go once its crate carries one.
-[[licenses.clarify]]
-crate = "atom-engine-wasm"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "blackhole-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "blackhole-engine-napi"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "chronos-engine-wasm"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "ream-test-core"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "ream-test-napi"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "inker-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "inker-engine-napi"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "rover-template-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "rover-template-engine-napi"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "sigil-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "sigil-engine-napi"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "vellum-engine-napi"
-expression = "MIT"
-license-files = []
-
+# Every other first-party crate states `license = "MIT"` in its own manifest,
+# except warden-engine as ream and the root workspace resolve it: a git
+# dependency pinned to warden tag v0.2.1, whose manifest predates the field.
+# Remove this entry once ream-http-napi points at a warden tag that carries
+# `license = "MIT"` in crates/warden-engine/Cargo.toml.
 [[licenses.clarify]]
 crate = "warden-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-crate = "warden-engine-napi"
 expression = "MIT"
 license-files = []
 
