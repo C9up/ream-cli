@@ -256,6 +256,11 @@ jobs:
       # Pinned and --locked: the auditor is itself a dependency of the release.
       - run: cargo install cargo-audit --locked --version 0.22.2
       - run: cargo audit --deny warnings
+      # The shared cargo-deny policy (advisories, licences, bans, sources):
+      # deny.toml is a generated copy of ream-dev's, kept identical by
+      # ream-dev's publish gate. Pinned and --locked like the auditor.
+      - run: cargo install cargo-deny --locked --version 0.20.2
+      - run: cargo deny check
       # THIRD-PARTY-NOTICES.md, the notices shipped beside the binary, follows
       # Cargo.lock: regenerated here, it fails the job when it differs from the
       # committed file, and so does a crate under a licence about.toml does not

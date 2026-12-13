@@ -1,0 +1,193 @@
+# Generated from deny.toml in the ream-dev repository - do not edit.
+#
+# This package's CI checks out this repository alone, so the shared cargo-deny
+# policy has to exist here. Edit the original and run `pnpm deny:sync` in
+# ream-dev; ream-dev's publish gate fails when this copy has drifted.
+
+# What `cargo deny` refuses, and the two things it is told to tolerate.
+#
+# Nothing ran this before: `pnpm quality:packages` tested the ROOT cargo
+# workspace only, which is two crates, and never looked at an advisory. Five
+# packages were failing strict clippy at the same time and nothing said so.
+#
+# Run it with `pnpm quality:rust`, which walks every package workspace.
+#
+# This file is the only authored copy. Each Rust package repository carries a
+# generated `deny.toml` (a header plus this file, byte for byte) because its CI
+# checks out that repository alone: `pnpm deny:sync` rewrites the copies, and
+# `scripts/check-publish-gates.mjs` fails when one has drifted or when a
+# package's CI or weekly cargo-refresh workflow does not run `cargo deny check`.
+
+[advisories]
+# The same policy as every package's CI job, `cargo audit --deny warnings`:
+# yanked, unmaintained and unsound all fail, not only vulnerabilities. The two
+# below are cargo-deny's defaults, written out so a default changing upstream
+# cannot quietly loosen the gate.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# READ THIS BEFORE DELETING AN ENTRY BELOW.
+#
+# One file, sixteen workspaces. `pnpm quality:rust` runs this against every
+# package's own Cargo workspace, so an exception that one package needs is
+# reported as `advisory-not-detected` by the other fifteen. That warning means
+# "this advisory did not come up HERE", not "this exception is dead", and
+# reading it the other way has already been done once.
+#
+# To decide whether an entry can go: remove it, run `pnpm quality:rust`, and
+# see whether any workspace turns red. The paste entry below was checked that
+# way: it fails ream-mcp.
+ignore = [
+  # RUSTSEC-2024-0436 — `paste` is unmaintained. A proc-macro that pastes
+  # identifiers together at compile time: it ships no runtime code, so an
+  # unmaintained release is a maintenance risk rather than an exposure. It comes
+  # in transitively and cannot be dropped without dropping its parent.
+  # Reached by ream-mcp (fastembed: tokenizers, and `image`'s rav1e) and by
+  # prism (`image`'s AVIF encoder rav1e 0.8.1, the latest release). Each of
+  # them accepts it in its own .cargo/audit.toml, with the same condition.
+  { id = "RUSTSEC-2024-0436", reason = "paste is a compile-time proc-macro with no runtime surface; transitive and unmaintained upstream" },
+  # RUSTSEC-2026-0206 / RUSTSEC-2026-0192 — `rustybuzz` and `ttf-parser` are
+  # unmaintained. Both reach vellum through krilla, which is what draws the
+  # PDF; krilla 0.8.2 is the latest release and has not moved to the named
+  # replacements (`harfrust`, `skrifa`) yet.
+  #
+  # ttf-parser also reaches prism, through ab_glyph 0.2.32 (the latest release),
+  # which parses the font a caller hands to `watermarkText`. prism accepts it in
+  # its own .cargo/audit.toml until ab_glyph, or what replaces it, is on skrifa.
+  #
+  # These are the only two entries here on code that parses UNTRUSTED input:
+  # an application embedding a font it did not author hands these crates bytes
+  # from outside. That is the exposure, and it is accepted knowingly rather
+  # than dismissed — both advisories say "No safe upgrade is available", so
+  # there is no version to move to and no configuration that avoids them short
+  # of dropping PDF output entirely.
+  #
+  # REVISIT ON EVERY krilla AND ab_glyph BUMP: rustybuzz goes the day krilla
+  # ships against harfrust, ttf-parser the day krilla and ab_glyph are both on
+  # skrifa.
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz via krilla: unmaintained with no fixed release; revisit when krilla moves to harfrust" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser via krilla/rustybuzz: unmaintained with no fixed release; revisit when krilla moves to skrifa" },
+]
+
+[bans]
+multiple-versions = "allow"
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CC0-1.0",
+  "MPL-2.0",
+  "BSL-1.0",
+  "OpenSSL",
+]
+# Licences accepted for one crate only, never for the whole graph.
+exceptions = [
+  # The Mozilla root certificates, as data: a permissive licence written for
+  # data. atlas ships webpki-roots (sqlx's TLS) and accepts it in its own
+  # about.toml; webpki-root-certs reaches goldstone only through the wasm32
+  # target of rustls-platform-verifier, which goldstone does not build.
+  { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+  { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+  # libfuzzer-sys reaches prism through rav1e under `cfg(fuzzing)` only, so it
+  # is never compiled into the shipped binary. NCSA is a permissive, BSD-style
+  # licence (OSI approved).
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+# First-party crates with no licence of their own in their manifest.
+#
+# astrolabe is proprietary ("All rights reserved", `publish = false`): its
+# crates are not third-party code, so they are left out of the licence check.
+[licenses.private]
+ignore = true
+
+# The other first-party crates without a `license` field ship inside packages
+# released under MIT (the repository's LICENSE and package.json say so).
+# warden-engine also reaches ream and the root workspace as a git dependency
+# pinned to a warden tag. The lasting fix is `license = "MIT"` in each of these
+# manifests; an entry here can go once its crate carries one.
+[[licenses.clarify]]
+crate = "atom-engine-wasm"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "blackhole-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "blackhole-engine-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "chronos-engine-wasm"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "ream-test-core"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "ream-test-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "inker-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "inker-engine-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "rover-template-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "rover-template-engine-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "sigil-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "sigil-engine-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "vellum-engine-napi"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "warden-engine"
+expression = "MIT"
+license-files = []
+
+[[licenses.clarify]]
+crate = "warden-engine-napi"
+expression = "MIT"
+license-files = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "allow"

@@ -16,6 +16,12 @@
 # issue with the link: opening the pull request from it runs the whole CI, the
 # tests on every platform included, before anything reaches main.
 #
+# The refreshed lock must pass what the CI's audit job enforces before the
+# branch is pushed: `cargo audit --deny warnings`, and `cargo deny check`
+# against deny.toml, the generated copy of ream-dev's shared policy
+# (advisories, licences, bans, sources). cargo deny reads metadata only, like
+# the other tools here.
+#
 # Nothing from the updated lock is compiled here: `cargo update`, cargo-about
 # and cargo audit read metadata only, and the tools are installed before the
 # checkout. The token is not persisted in the checkout and reaches the push and
@@ -47,6 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       # Pinned and --locked, the same versions as the CI's audit job.
       - run: cargo install cargo-audit --locked --version 0.22.2
+      - run: cargo install cargo-deny --locked --version 0.20.2
       - run: cargo install cargo-about --locked --version 0.9.3 --features cli
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -69,6 +76,8 @@ jobs:
       - if: steps.update.outputs.changed == 'true'
         run: cargo audit --deny warnings
       - if: steps.update.outputs.changed == 'true'
+        run: cargo deny check
+      - if: steps.update.outputs.changed == 'true'
         run: node scripts/third-party-notices.mjs
       - if: steps.update.outputs.changed == 'true'
         name: Push the cargo-refresh branch
@@ -90,7 +99,7 @@ jobs:
         run: |
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...cargo-refresh?expand=1"
           {
-            echo "Compatible updates are on the \`cargo-refresh\` branch, with THIRD-PARTY-NOTICES.md regenerated and the advisory audit green."
+            echo "Compatible updates are on the \`cargo-refresh\` branch, with THIRD-PARTY-NOTICES.md regenerated, the advisory audit and the cargo-deny policy green."
             echo
             echo "Open the pull request to run the CI: $url"
             echo "If that pull request is already open, close and reopen it: a push by this workflow does not run the CI."
