@@ -1603,6 +1603,27 @@ fn install_failure(said: &str) -> String {
     format!("adb install failed: {hint}\n{}", said.trim())
 }
 
+/// What `adb shell am start` said when it did not start the activity, or
+/// None when it did. `am` reports a refused start (no such activity, an
+/// intent nothing resolves, a permission denial) on an `Error` or exception
+/// line, with a zero exit status on some Android versions; adb itself exits
+/// nonzero when the device is gone. `bundle.mjs` (`startFailure`) applies the
+/// same rule to the debug build's launches.
+fn start_failure(succeeded: bool, said: &str) -> Option<String> {
+    let refused = said.lines().map(str::trim).any(|line| {
+        line.starts_with("Error") || line.contains("Exception") || line.contains("exception")
+    });
+    if succeeded && !refused {
+        return None;
+    }
+    let said = said.trim();
+    Some(if said.is_empty() {
+        "adb gave no message".to_string()
+    } else {
+        said.to_string()
+    })
+}
+
 pub fn run_on_device(release: bool, requested: Option<&str>) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let serial = device(requested)?;
@@ -1629,22 +1650,36 @@ pub fn run_on_device(release: bool, requested: Option<&str>) -> Result<(), Strin
     }
     let activity = format!("{}/.MainActivity", config.id);
     if release {
-        adb()
+        let output = adb()
             .args(["-s", &serial, "shell", "am", "start", "-n", &activity])
-            .status()
+            .output()
             .map_err(|e| format!("adb: {e}"))?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(why) = start_failure(output.status.success(), &said) {
+            return Err(format!("{} did not start on {serial}:\n{why}", config.name));
+        }
         crate::ui::success(&format!("{} is running on {serial}", config.name));
         return Ok(());
     }
     // The debug build asks the phone's port 8081 for its JS: the server takes
     // 8081 when it is free, else the next free port, and adb maps 8081 to it.
     let port = dev_port();
-    let _ = adb()
+    // adb prints the port it maps, a bare "8081" kept out of ream's lines.
+    let reversed = adb()
         .args(["-s", &serial, "reverse", "tcp:8081"])
         .arg(format!("tcp:{port}"))
-        // adb prints the port it maps, a bare "8081" among ream's lines.
-        .stdout(std::process::Stdio::null())
-        .status();
+        .output()
+        .map_err(|e| format!("adb: {e}"))?;
+    if !reversed.status.success() {
+        return Err(format!(
+            "adb reverse failed: the debug build could not reach its JS on this computer\n{}",
+            String::from_utf8_lossy(&reversed.stderr).trim()
+        ));
+    }
     if port != DEV_PORT {
         crate::ui::info(&format!(
             "Port {DEV_PORT} is taken: the JS is served on {port} (the phone still asks 8081)"
@@ -1690,6 +1725,10 @@ pub fn run_on_device(release: bool, requested: Option<&str>) -> Result<(), Strin
             "ream:failed" => {
                 crate::ui::warning("The JS did not build: the app keeps the last bundle")
             }
+            "ream:unlaunched" => crate::ui::warning(&format!(
+                "{} did not start on {serial} (adb's message above): a saved change tries again",
+                config.name
+            )),
             _ => println!("{line}"),
         }
     }
@@ -2822,6 +2861,148 @@ mod tests {
         )
         .contains("Install via USB"));
         assert!(install_failure("INSTALL_FAILED_UPDATE_INCOMPATIBLE").contains("adb uninstall"));
+    }
+
+    #[test]
+    fn tells_a_refused_activity_start_from_a_started_one() {
+        assert_eq!(
+            start_failure(
+                true,
+                "Starting: Intent { cmp=ch.c9up.tessel/.MainActivity }\n"
+            ),
+            None
+        );
+        // `am` exits 0 on some Android versions when it refuses the start.
+        let missing = "Starting: Intent { cmp=ch.c9up.tessel/.MainActivity }\nError type 3\n\
+                       Error: Activity class {ch.c9up.tessel/ch.c9up.tessel.MainActivity} does not exist.\n";
+        assert!(start_failure(true, missing).unwrap().contains(
+            "Activity class {ch.c9up.tessel/ch.c9up.tessel.MainActivity} does not exist"
+        ));
+        assert!(start_failure(
+            true,
+            "java.lang.SecurityException: Permission Denial: starting Intent"
+        )
+        .unwrap()
+        .contains("Permission Denial"));
+        assert!(
+            start_failure(false, "adb: device 'emulator-5554' not found\n")
+                .unwrap()
+                .contains("not found")
+        );
+        assert_eq!(start_failure(false, "").unwrap(), "adb gave no message");
+    }
+
+    /// The lines `bundle.mjs serve` prints over two successful builds, with
+    /// a stand-in esbuild and an adb whose `am start` prints `says` and
+    /// exits `exit`.
+    #[cfg(unix)]
+    fn served_lines(name: &str, says: &str, exit: i32) -> Vec<String> {
+        use std::io::BufRead;
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp(name);
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/esbuild")).unwrap();
+        // Builds twice, as a save after the first build would.
+        std::fs::write(
+            root.join("node_modules/esbuild/index.js"),
+            "exports.context = async (config) => ({\n\
+             \tasync watch() {\n\
+             \t\tconst ends = [];\n\
+             \t\tconst build = { onStart() {}, onResolve() {}, onEnd(end) { ends.push(end); } };\n\
+             \t\tfor (const plugin of config.plugins) plugin.setup(build);\n\
+             \t\tfor (let i = 0; i < 2; i++) for (const end of ends) end({ errors: [], outputFiles: [] });\n\
+             \t},\n\
+             \tdispose() {},\n\
+             });\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("says.txt"), says).unwrap();
+        let adb = root.join("adb");
+        std::fs::write(
+            &adb,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\" am start \"*) cat '{}' >&2; exit {exit};; esac\nexit 0\n",
+                root.join("says.txt").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("bundle.mjs"), T_BUNDLER).unwrap();
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let options = json!({
+            "mode": "serve", "root": root, "entry": "mobile/index.ts",
+            "styles": root.join("styles.json"), "out": root.join(".ream/dev/index.bundle"),
+            "dev": true, "port": port, "adb": adb, "serial": "emulator-5554",
+            "id": "ch.c9up.tessel", "activity": "ch.c9up.tessel/.MainActivity",
+        });
+        let mut server = Command::new("node")
+            .current_dir(&root)
+            .arg(root.join("bundle.mjs"))
+            .arg(options.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = server.stdout.take().unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        // The server keeps running: read until both builds are reported.
+        let mut seen = Vec::new();
+        while seen
+            .iter()
+            .filter(|l: &&String| l.starts_with("ream:"))
+            .count()
+            < 2
+        {
+            match lines.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(line) => seen.push(line),
+                Err(_) => break,
+            }
+        }
+        let _ = server.kill();
+        let _ = server.wait();
+        seen
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_debug_run_reports_ready_and_reloaded_only_once_the_app_started() {
+        let lines = served_lines(
+            "serve-started",
+            "Starting: Intent { cmp=ch.c9up.tessel/.MainActivity }\n",
+            0,
+        );
+        assert_eq!(lines, ["ream:ready", "ream:rebuilt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_debug_run_reports_a_start_the_device_refused_with_adb_s_message() {
+        let lines = served_lines(
+            "serve-refused",
+            "Error type 3\nError: Activity class {ch.c9up.tessel/ch.c9up.tessel.MainActivity} does not exist.\n",
+            0,
+        );
+        let markers: Vec<&String> = lines.iter().filter(|l| l.starts_with("ream:")).collect();
+        assert_eq!(markers, ["ream:unlaunched", "ream:unlaunched"]);
+        assert!(lines.iter().any(|l| l.contains("does not exist")));
+
+        let lines = served_lines("serve-gone", "adb: device 'emulator-5554' not found\n", 1);
+        let markers: Vec<&String> = lines.iter().filter(|l| l.starts_with("ream:")).collect();
+        assert_eq!(markers, ["ream:unlaunched", "ream:unlaunched"]);
+        assert!(lines.iter().any(|l| l.contains("not found")));
     }
 
     /// The public key of a fixed seed.

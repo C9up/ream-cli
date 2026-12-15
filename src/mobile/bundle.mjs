@@ -7,7 +7,8 @@
 // mode "serve": rebuilds on every saved change and serves the bundle at
 // http://localhost:<port>/index.bundle (its source map beside it, at
 // index.bundle.map), which a debug build fetches at its start. Once a build is served, it starts the app on the device; each later
-// build that succeeds starts it again. It shows the app's logs (logcat tag
+// build that succeeds starts it again, and a start the device refuses is
+// reported (`ream:unlaunched`) instead of `ream:ready` or `ream:rebuilt`. It shows the app's logs (logcat tag
 // OrbitJS), with stack frames of the bundle mapped back to the sources.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -95,9 +96,23 @@ if (options.mode === "build") {
 const adb = (...args) => [options.adb, ["-s", options.serial, ...args]];
 const run = (...args) => spawnSync(...adb(...args), { stdio: "ignore" });
 
+// What `am start` said when it did not start the activity, or null when it
+// did: an `Error` or exception line (some Android versions exit 0 then), or
+// a failed adb. The same rule as `start_failure` in ream-cli's mobile.rs.
+function startFailure(result) {
+	const said = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+	const refused = said
+		.split("\n")
+		.map((line) => line.trim())
+		.some((line) => line.startsWith("Error") || /[Ee]xception/.test(line));
+	if (result.status === 0 && !refused) return null;
+	return said || result.error?.message || "adb gave no message";
+}
+
+// Restarts the app; returns adb's message when the activity did not start.
 function launch() {
 	run("shell", "am", "force-stop", options.id);
-	run("shell", "am", "start", "-n", options.activity);
+	return startFailure(spawnSync(...adb("shell", "am", "start", "-n", options.activity), { encoding: "utf8" }));
 }
 
 let map = null;
@@ -131,22 +146,26 @@ function followLogs() {
 	process.on("exit", () => logcat.kill());
 }
 
-let started = false;
+let following = false;
+let launched = false;
 onBuilt = (ok) => {
 	if (!ok) {
 		console.log("ream:failed");
 		return;
 	}
 	loadMap();
-	if (!started) {
-		started = true;
-		console.log("ream:ready");
+	if (!following) {
+		following = true;
 		followLogs();
-		launch();
-	} else {
-		console.log("ream:rebuilt");
-		launch();
 	}
+	const failure = launch();
+	if (failure !== null) {
+		console.log(failure);
+		console.log("ream:unlaunched");
+		return;
+	}
+	console.log(launched ? "ream:rebuilt" : "ream:ready");
+	launched = true;
 };
 
 // The bundle names its source map, which DevTools (on this computer) fetches
