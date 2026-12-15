@@ -1605,13 +1605,19 @@ fn install_failure(said: &str) -> String {
 
 /// What `adb shell am start` said when it did not start the activity, or
 /// None when it did. `am` reports a refused start (no such activity, an
-/// intent nothing resolves, a permission denial) on an `Error` or exception
-/// line, with a zero exit status on some Android versions; adb itself exits
-/// nonzero when the device is gone. `bundle.mjs` (`startFailure`) applies the
-/// same rule to the debug build's launches.
+/// intent nothing resolves, a permission denial) with a zero exit status on
+/// some Android versions; adb itself exits nonzero when the device is gone.
+/// `am`'s diagnostics name themselves before a line's first colon: `Error:`,
+/// `Error type 3`, `Remote exception:`, `Exception occurred while executing`,
+/// or a stack trace headed by its class (`java.lang.SecurityException:`).
+/// Only that head is read: the `Starting: Intent { cmp=... }` line carries
+/// the app id, which may contain "exception".
+/// `bundle.mjs` (`startFailure`) applies the same rule to the debug build's
+/// launches.
 fn start_failure(succeeded: bool, said: &str) -> Option<String> {
-    let refused = said.lines().map(str::trim).any(|line| {
-        line.starts_with("Error") || line.contains("Exception") || line.contains("exception")
+    let refused = said.lines().any(|line| {
+        let head = line.split(':').next().unwrap_or_default().trim();
+        head.starts_with("Error") || head.to_ascii_lowercase().contains("exception")
     });
     if succeeded && !refused {
         return None;
@@ -2890,6 +2896,38 @@ mod tests {
                 .contains("not found")
         );
         assert_eq!(start_failure(false, "").unwrap(), "adb gave no message");
+        // The shell command's own report of an exception, and its binder one.
+        assert!(start_failure(
+            true,
+            "Starting: Intent { cmp=ch.c9up.tessel/.MainActivity }\n\n\
+             Exception occurred while executing 'start':\n\
+             java.lang.SecurityException: Permission Denial: starting Intent\n\
+             \tat com.android.server.am.ActivityManagerService.startActivity(Unknown Source)\n"
+        )
+        .unwrap()
+        .contains("Permission Denial"));
+        assert!(start_failure(true, "Remote exception: android.os.DeadObjectException").is_some());
+    }
+
+    #[test]
+    fn an_app_id_containing_exception_does_not_make_a_start_refused() {
+        for id in ["com.example.exception", "com.example.NoException"] {
+            assert_eq!(
+                start_failure(
+                    true,
+                    &format!("Starting: Intent {{ cmp={id}/.MainActivity }}\n")
+                ),
+                None,
+                "{id}"
+            );
+            let missing = format!(
+                "Starting: Intent {{ cmp={id}/.MainActivity }}\nError type 3\n\
+                 Error: Activity class {{{id}/{id}.MainActivity}} does not exist.\n"
+            );
+            assert!(start_failure(true, &missing)
+                .unwrap()
+                .contains("does not exist"));
+        }
     }
 
     /// The lines `bundle.mjs serve` prints over two successful builds, with
@@ -2989,6 +3027,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_debug_run_reports_ready_for_an_app_id_containing_exception() {
+        let lines = served_lines(
+            "serve-exception-id",
+            "Starting: Intent { cmp=com.example.exception/.MainActivity }\n",
+            0,
+        );
+        assert_eq!(lines, ["ream:ready", "ream:rebuilt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_debug_run_reports_a_start_the_device_refused_with_adb_s_message() {
         let lines = served_lines(
             "serve-refused",
@@ -2998,6 +3047,15 @@ mod tests {
         let markers: Vec<&String> = lines.iter().filter(|l| l.starts_with("ream:")).collect();
         assert_eq!(markers, ["ream:unlaunched", "ream:unlaunched"]);
         assert!(lines.iter().any(|l| l.contains("does not exist")));
+
+        let lines = served_lines(
+            "serve-denied",
+            "java.lang.SecurityException: Permission Denial: starting Intent\n",
+            0,
+        );
+        let markers: Vec<&String> = lines.iter().filter(|l| l.starts_with("ream:")).collect();
+        assert_eq!(markers, ["ream:unlaunched", "ream:unlaunched"]);
+        assert!(lines.iter().any(|l| l.contains("Permission Denial")));
 
         let lines = served_lines("serve-gone", "adb: device 'emulator-5554' not found\n", 1);
         let markers: Vec<&String> = lines.iter().filter(|l| l.starts_with("ream:")).collect();

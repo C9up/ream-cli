@@ -97,14 +97,18 @@ const adb = (...args) => [options.adb, ["-s", options.serial, ...args]];
 const run = (...args) => spawnSync(...adb(...args), { stdio: "ignore" });
 
 // What `am start` said when it did not start the activity, or null when it
-// did: an `Error` or exception line (some Android versions exit 0 then), or
-// a failed adb. The same rule as `start_failure` in ream-cli's mobile.rs.
+// did: a diagnostic of `am` (some Android versions exit 0 then), or a failed
+// adb. A diagnostic names itself before the line's first colon (`Error:`,
+// `Error type 3`, `Remote exception:`, `java.lang.SecurityException:`); the
+// rest is not read, as `Starting: Intent { cmp=... }` carries the app id,
+// which may contain "exception". The same rule as `start_failure` in
+// ream-cli's mobile.rs.
 function startFailure(result) {
 	const said = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-	const refused = said
-		.split("\n")
-		.map((line) => line.trim())
-		.some((line) => line.startsWith("Error") || /[Ee]xception/.test(line));
+	const refused = said.split("\n").some((line) => {
+		const head = line.split(":", 1)[0].trim();
+		return head.startsWith("Error") || /exception/i.test(head);
+	});
 	if (result.status === 0 && !refused) return null;
 	return said || result.error?.message || "adb gave no message";
 }
