@@ -313,8 +313,10 @@ fn env_files_in(dir: &std::path::Path) -> Vec<String> {
 /// boundaries gets a full reload for every change, which is the behaviour
 /// `--watch` gave it, by a shorter route.
 ///
-/// `resources/` is deliberately absent from what the loader watches: an asset
-/// watcher owns it, and a stylesheet edit must not restart the server.
+/// The loader watches the project's code directories plus the folder each
+/// boundary glob names (`./resources/pages/*.js` gives `resources/pages`),
+/// never the whole of `resources/`: an asset watcher owns it, and a
+/// stylesheet edit must not restart the server.
 pub fn dev_args() -> Vec<String> {
     vec![
         "--import".to_string(),
