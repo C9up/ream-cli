@@ -564,12 +564,15 @@ fn package_json(name: &str, template: &str) -> String {
 
     // What may be swapped in the running process instead of restarting it.
     //
-    // ENTRY MODULES ONLY, and each has to be reached by a DYNAMIC import. That
-    // is not a preference: a boundary is where the loader stops walking up,
-    // because whoever imports it will ask for it again — and a module reached
-    // by a static import never will. A `**` glob that also catches the
-    // components an entry imports statically therefore turns every change into
-    // a full reload, which looks exactly like hot reloading being broken.
+    // ENTRY MODULES ONLY, each reached by a DYNAMIC import. A boundary is
+    // where the loader stops walking up, but only for the modules that import
+    // it with `import()`: they will ask for it again. A module that imports a
+    // boundary statically bound the old one at boot and never asks again, so
+    // the change goes on up through it, to a dynamically imported boundary
+    // above (swap) or to the entry (full restart). A controller the route file
+    // imports statically therefore restarts the server on every save. A
+    // service a controller imports needs no glob: it is swapped with the
+    // controller on the way up.
     //
     // The key is `hotHook`, as upstream names it: an application moving over
     // from AdonisJS keeps the block it already has.

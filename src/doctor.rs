@@ -258,20 +258,14 @@ fn check_package_json() -> Check {
     }
 }
 
-/// Does `ream dev` swap a changed module, or reload the server on every save?
-///
-/// `dev` always loads `@c9up/ream/hot`; what decides is whether package.json
-/// declares `hotHook.boundaries`. Without them every change walks up to a
-/// module nobody re-imports and becomes a full reload, which LOOKS like it is
-/// working, so nothing would say so.
-///
 /// The boundaries glob that matches THIS project's layout.
 ///
 /// Suggesting the wrong one is worse than suggesting nothing: boundaries that
-/// match no file leave hot-hook with nothing to invalidate, and `dev` has by
-/// then dropped `--watch` for a loader that reloads nothing at all. A flat
-/// `app/controllers` and a modular `app/modules/*/controllers` are both
-/// conventional here, so the answer is read from disk rather than assumed.
+/// match no file give the loader nothing to swap, so every change still
+/// restarts the server, and the check then passes because a boundary is
+/// declared. A flat `app/controllers` and a modular
+/// `app/modules/*/controllers` are both conventional here, so the answer is
+/// read from disk rather than assumed.
 fn boundaries_suggestion(root: &Path) -> String {
     let mut globs: Vec<&str> = Vec::new();
     if root.join("app/controllers").is_dir() {
@@ -298,6 +292,12 @@ fn boundaries_suggestion(root: &Path) -> String {
     format!(r#""hotHook": {{ "boundaries": [{list}] }}"#)
 }
 
+/// Does `ream dev` swap a changed module, or reload the server on every save?
+///
+/// `dev` always loads `@c9up/ream/hot`; what decides is whether package.json
+/// declares `hotHook.boundaries`. Without them every change walks up to a
+/// module nobody re-imports and becomes a full reload, which LOOKS like it is
+/// working, so nothing would say so.
 fn check_hot_reload() -> Check {
     check_hot_reload_at(Path::new("."))
 }
@@ -334,7 +334,7 @@ fn check_hot_reload_at(root: &Path) -> Check {
             status: Status::Warn,
             message: "no hotHook.boundaries — every change restarts the server".to_string(),
             fix: Some(format!(
-                "Add to package.json: {} - ENTRY points only, never a glob that also catches services or entities, and import controllers lazily, [() => import(...), 'method'], or the swap cannot reach them",
+                "Add to package.json: {} - ENTRY points only (a service needs no glob: it is swapped with the controller that imports it), and import controllers lazily, [() => import(...), 'method'], or each change to them restarts the server",
                 boundaries_suggestion(root)
             )),
         },
@@ -607,12 +607,18 @@ mod tests {
         );
         // No app/middleware here, so no glob for it.
         assert!(!fix.contains("\"./app/middleware/*.ts\""), "{fix}");
-        // The two mistakes that make a declared boundary swap nothing.
+        // Entries only, and the static import that turns a swap into a restart.
         assert!(
-            fix.contains("never a glob that also catches services or entities"),
+            fix.contains(
+                "a service needs no glob: it is swapped with the controller that imports it"
+            ),
             "{fix}"
         );
         assert!(fix.contains("[() => import(...), 'method']"), "{fix}");
+        assert!(
+            fix.contains("or each change to them restarts the server"),
+            "{fix}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

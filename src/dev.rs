@@ -580,8 +580,8 @@ pub fn run_attached(command: &str, args: &[&str]) -> Result<ExitStatus, String> 
 /// syntax error you already corrected, until the entry point itself is touched.
 /// `--watch-path` watches a directory whatever the graph contains.
 ///
-/// In HMR mode the watcher lives INSIDE the server process (hot-hook registers
-/// it), which has the same hole and deeper: a process that dies takes its
+/// The hot loader's watcher lives INSIDE the server process (`@c9up/ream/hot`
+/// starts it), which has the same hole and deeper: a process that dies takes its
 /// watcher with it, so nothing is left to notice the fix. These are the
 /// directories [`wait_for_change`] then watches from out here.
 pub const WATCH_DIRS: &[&str] = &[
@@ -697,9 +697,8 @@ pub struct Process {
     pub spec: CommandSpec,
     /// Whether this process asking to be restarted is honoured.
     ///
-    /// Only the dev server sets it, and only in HMR mode: `@c9up/ream/hot`
-    /// exits on [`EXIT_RESTART`] when hot-hook reports a change it cannot
-    /// swap in place. Upstream hears the same event over Node's IPC channel,
+    /// Only the dev server sets it: `@c9up/ream/hot` exits on
+    /// [`EXIT_RESTART`] when a change cannot be swapped in place. Upstream hears the same event over Node's IPC channel,
     /// which a Rust parent does not have.
     pub restartable: bool,
     /// Whether this process reads the terminal's keys (see [`keyboard`]).
@@ -943,7 +942,7 @@ pub fn run_together(processes: Vec<Process>, watch_dirs: &[&str]) -> Result<(), 
                 }
             }
 
-            // A crash is one file away from being fixed, and in HMR mode the
+            // A crash is one file away from being fixed, and the hot loader's
             // watcher that would have seen the fix died with the process. So
             // the session stays up and watches from out here — a syntax error
             // used to end `ream dev`, and the next save had nobody left to
