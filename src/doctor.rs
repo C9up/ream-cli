@@ -272,15 +272,15 @@ fn check_package_json() -> Check {
 /// then dropped `--watch` for a loader that reloads nothing at all. A flat
 /// `app/controllers` and a modular `app/modules/*/controllers` are both
 /// conventional here, so the answer is read from disk rather than assumed.
-fn boundaries_suggestion() -> String {
+fn boundaries_suggestion(root: &Path) -> String {
     let mut globs: Vec<&str> = Vec::new();
-    if Path::new("app/controllers").is_dir() {
+    if root.join("app/controllers").is_dir() {
         globs.push("./app/controllers/**/*.ts");
     }
-    if Path::new("app/middleware").is_dir() {
+    if root.join("app/middleware").is_dir() {
         globs.push("./app/middleware/*.ts");
     }
-    if Path::new("app/modules").is_dir() {
+    if root.join("app/modules").is_dir() {
         // One directory per bounded context; the glob covers every module
         // without naming them, so a new module needs no edit here.
         globs.push("./app/modules/*/controllers/*.ts");
@@ -299,7 +299,12 @@ fn boundaries_suggestion() -> String {
 }
 
 fn check_hot_reload() -> Check {
-    let declared = std::fs::read_to_string("package.json")
+    check_hot_reload_at(Path::new("."))
+}
+
+/// Rooted for the same reason as [`check_ts_loader_at`].
+fn check_hot_reload_at(root: &Path) -> Check {
+    let declared = std::fs::read_to_string(root.join("package.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
     let boundaries = declared
@@ -330,7 +335,7 @@ fn check_hot_reload() -> Check {
             message: "no hotHook.boundaries — every change restarts the server".to_string(),
             fix: Some(format!(
                 "Add to package.json: {} - ENTRY points only, never a glob that also catches services or entities, and import controllers lazily, [() => import(...), 'method'], or the swap cannot reach them",
-                boundaries_suggestion()
+                boundaries_suggestion(root)
             )),
         },
     }
@@ -521,6 +526,93 @@ mod tests {
         let check = check_ts_loader_at(&dir);
         assert!(matches!(check.status, Status::Fail));
         assert_eq!(check.fix.as_deref(), Some("Run `pnpm install`"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hot_reload_passes_and_counts_the_declared_boundaries() {
+        let dir = fixture("hot-declared");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"hotHook":{"boundaries":["./app/controllers/**/*.ts","./app/middleware/*.ts"]}}"#,
+        )
+        .unwrap();
+        let check = check_hot_reload_at(&dir);
+        assert!(matches!(check.status, Status::Pass));
+        assert!(
+            check.message.starts_with("2 boundaries declared"),
+            "{}",
+            check.message
+        );
+        assert!(check.fix.is_none());
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"hotHook":{"boundaries":["./app/controllers/**/*.ts"]}}"#,
+        )
+        .unwrap();
+        let single = check_hot_reload_at(&dir);
+        assert!(
+            single.message.starts_with("1 boundary declared"),
+            "{}",
+            single.message
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No block, and an empty list, both mean every save restarts the server.
+    /// A working server hides that, so the check is the only thing that says it.
+    #[test]
+    fn hot_reload_warns_when_no_boundary_is_declared() {
+        let dir = fixture("hot-missing");
+        for manifest in [
+            r#"{"name":"app"}"#,
+            r#"{"hotHook":{}}"#,
+            r#"{"hotHook":{"boundaries":[]}}"#,
+        ] {
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            let check = check_hot_reload_at(&dir);
+            assert!(matches!(check.status, Status::Warn), "{manifest}");
+            assert_eq!(
+                check.message, "no hotHook.boundaries — every change restarts the server",
+                "{manifest}"
+            );
+            assert!(check.fix.is_some(), "{manifest}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The advice names the globs of the folders this project has, and only
+    /// those: a glob that matches nothing leaves the loader nothing to swap.
+    #[test]
+    fn hot_reload_advice_matches_the_project_layout() {
+        let dir = fixture("hot-advice");
+        std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+
+        let bare = check_hot_reload_at(&dir).fix.unwrap();
+        assert!(
+            bare.contains(r#""hotHook": { "boundaries": [ ... ] } - the ENTRY points your routes import lazily"#),
+            "{bare}"
+        );
+        assert!(!bare.contains("./app/"), "{bare}");
+
+        std::fs::create_dir_all(dir.join("app/controllers")).unwrap();
+        std::fs::create_dir_all(dir.join("app/modules")).unwrap();
+        let fix = check_hot_reload_at(&dir).fix.unwrap();
+        assert!(
+            fix.starts_with(
+                r#"Add to package.json: "hotHook": { "boundaries": ["./app/controllers/**/*.ts", "./app/modules/*/controllers/*.ts", "./app/modules/*/middleware/*.ts"] }"#
+            ),
+            "{fix}"
+        );
+        // No app/middleware here, so no glob for it.
+        assert!(!fix.contains("\"./app/middleware/*.ts\""), "{fix}");
+        // The two mistakes that make a declared boundary swap nothing.
+        assert!(
+            fix.contains("never a glob that also catches services or entities"),
+            "{fix}"
+        );
+        assert!(fix.contains("[() => import(...), 'method']"), "{fix}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
