@@ -467,9 +467,9 @@ pub fn read_config(root: &Path) -> Result<MobileConfig, String> {
         .output()
         .map_err(|e| format!("Failed to read reamrc.ts: {e}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "Could not read reamrc.ts:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim()
+        return Err(crate::commands::rc_read_error(
+            root,
+            &String::from_utf8_lossy(&output.stderr),
         ));
     }
     let rc: Value = serde_json::from_slice(&output.stdout)

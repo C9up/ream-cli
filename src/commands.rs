@@ -329,6 +329,32 @@ pub fn dev_args() -> Vec<String> {
     ]
 }
 
+/// Why reading `reamrc.ts` failed, from Node's stderr, with the fix when the
+/// cause is the project's package type.
+///
+/// `@swc-node/register` takes the `.ts` files of a package.json without
+/// `"type": "module"` for CommonJS once a tsconfig.json is there, yet compiles
+/// them to ES modules: Node then fails on `reamrc.ts` with
+/// `ERR_REQUIRE_CYCLE_MODULE`, which names neither cause nor fix (a React
+/// Native project's package.json has no type, and its tsconfig).
+pub fn rc_read_error(root: &std::path::Path, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let typed = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|pkg| pkg.get("type").and_then(serde_json::Value::as_str) == Some("module"));
+    if stderr.contains("ERR_REQUIRE_CYCLE_MODULE") && !typed {
+        format!(
+            "Could not read reamrc.ts:\n{stderr}\n\n\
+             The TypeScript loader took reamrc.ts for CommonJS: package.json has no \
+             `\"type\": \"module\"`. Add it (CommonJS files such as babel.config.js \
+             then take the .cjs extension)."
+        )
+    } else {
+        format!("Could not read reamrc.ts:\n{stderr}")
+    }
+}
+
 /// Read `assets` from the rc file, if the project has one.
 ///
 /// The rc file is TypeScript, so it is read by Node rather than parsed here —
@@ -376,8 +402,10 @@ pub fn read_rc() -> Result<RcSlice, String> {
     if !output.status.success() {
         // A broken rc file must not silently drop the assets pipeline or ship a
         // `dist/` without its translations: say so rather than carrying on.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Could not read reamrc.ts:\n{}", stderr.trim()));
+        return Err(rc_read_error(
+            std::path::Path::new("."),
+            &String::from_utf8_lossy(&output.stderr),
+        ));
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
@@ -2772,6 +2800,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("fixture dir");
         dir
+    }
+
+    #[test]
+    fn rc_read_error_names_the_missing_module_type() {
+        // labs/orbit-app: a React Native package.json (no type) and tsconfig.
+        let cycle = "Error [ERR_REQUIRE_CYCLE_MODULE]: Cannot require() ES Module /app/reamrc.ts in a cycle.";
+        let dir = loader_fixture("rc-typeless");
+        std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        let err = rc_read_error(&dir, cycle);
+        assert!(
+            err.starts_with("Could not read reamrc.ts:\nError [ERR_REQUIRE_CYCLE_MODULE]"),
+            "{err}"
+        );
+        assert!(err.contains(r#"`"type": "module"`"#), "{err}");
+
+        // Typed already, or another failure: Node's words alone.
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"app","type":"module"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rc_read_error(&dir, cycle),
+            format!("Could not read reamrc.ts:\n{cycle}")
+        );
+        std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        assert_eq!(
+            rc_read_error(&dir, "SyntaxError: Unexpected token\n"),
+            "Could not read reamrc.ts:\nSyntaxError: Unexpected token"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
