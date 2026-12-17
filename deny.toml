@@ -105,18 +105,9 @@ exceptions = [
 #
 # astrolabe is proprietary ("All rights reserved", `publish = false`): its
 # crates are not third-party code, so they are left out of the licence check.
+# Every other first-party crate states `license = "MIT"` in its own manifest.
 [licenses.private]
 ignore = true
-
-# Every other first-party crate states `license = "MIT"` in its own manifest,
-# except warden-engine as ream and the root workspace resolve it: a git
-# dependency pinned to warden tag v0.2.1, whose manifest predates the field.
-# Remove this entry once ream-http-napi points at a warden tag that carries
-# `license = "MIT"` in crates/warden-engine/Cargo.toml.
-[[licenses.clarify]]
-crate = "warden-engine"
-expression = "MIT"
-license-files = []
 
 [sources]
 unknown-registry = "deny"
