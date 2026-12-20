@@ -199,6 +199,48 @@ fn pm_detection_pnpm() {
 }
 
 #[test]
+fn pnpm_at_a_workspace_root_adds_to_the_root() {
+    let p = ream_project("pnpm-workspace-root");
+    p.touch("pnpm-lock.yaml");
+    p.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    let _ = run_add_dry(&p, &["@c9up/nebula"]);
+    let log = p.read_dry_run_log();
+    assert_eq!(
+        log.lines().next(),
+        Some("pnpm add -w @c9up/nebula"),
+        "expected -w at a pnpm workspace root, got: {:?}",
+        log
+    );
+}
+
+#[test]
+fn pnpm_in_a_workspace_member_adds_to_the_member() {
+    let root = TempProject::new("pnpm-workspace-member");
+    root.touch("pnpm-lock.yaml");
+    root.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    root.write(
+        "packages/web/package.json",
+        r#"{ "name": "web", "private": true }"#,
+    );
+    let output = cli()
+        .arg("add")
+        .arg("@c9up/nebula")
+        .current_dir(root.path.join("packages/web"))
+        .env("REAM_ADD_DRY_RUN", "1")
+        .env("REAM_ADD_DRY_RUN_LOG", root.dry_run_log())
+        .output()
+        .expect("ream add (dry-run)");
+    let log = root.read_dry_run_log();
+    assert_eq!(
+        log.lines().next(),
+        Some("pnpm add @c9up/nebula"),
+        "expected no -w inside a workspace member, got: {:?} (stderr: {})",
+        log,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn pm_detection_yarn() {
     let p = ream_project("yarn");
     p.touch("yarn.lock");

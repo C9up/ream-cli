@@ -134,10 +134,25 @@ fn detect_package_manager_from(
 }
 
 /// One install command for every package, as upstream's `installPackages`.
-fn install_args(pm: PackageManager, dev: bool, packages: &[String]) -> Vec<String> {
+///
+/// `workspace_root` is true when the command runs in a folder that holds a
+/// `pnpm-workspace.yaml`: pnpm refuses to add a dependency there
+/// (ERR_PNPM_ADDING_TO_ROOT) unless `-w` says the root is meant, which it is
+/// for an app. Upstream's installer (`@antfu/install-pkg`) adds the same flag
+/// on the same condition. A workspace member does not get it, so the package
+/// still lands in that member.
+fn install_args(
+    pm: PackageManager,
+    dev: bool,
+    workspace_root: bool,
+    packages: &[String],
+) -> Vec<String> {
     let mut a = match pm {
         PackageManager::Pnpm | PackageManager::Yarn => {
             let mut a = vec!["add".to_string()];
+            if workspace_root && pm == PackageManager::Pnpm {
+                a.push("-w".to_string());
+            }
             if dev {
                 a.push("-D".to_string());
             }
@@ -414,7 +429,11 @@ pub fn run(request: &AddRequest) -> Result<(), String> {
         }
     };
 
-    let args = install_args(pm, request.dev, &full_specs);
+    let workspace_root = std::env::current_dir()
+        .map_err(|e| format!("Failed to read current directory: {}", e))?
+        .join("pnpm-workspace.yaml")
+        .exists();
+    let args = install_args(pm, request.dev, workspace_root, &full_specs);
     let force = request.force;
     let full_spec = full_specs.join(", ");
 
@@ -647,6 +666,7 @@ mod tests {
             install_args(
                 PackageManager::Npm,
                 true,
+                false,
                 &strings(&["@c9up/atlas", "@c9up/rune@1"])
             ),
             strings(&["install", "--save-dev", "@c9up/atlas", "@c9up/rune@1"])
@@ -722,7 +742,12 @@ mod tests {
     #[test]
     fn install_args_pnpm_regular() {
         assert_eq!(
-            install_args(PackageManager::Pnpm, false, &["@c9up/atlas".to_string()]),
+            install_args(
+                PackageManager::Pnpm,
+                false,
+                false,
+                &["@c9up/atlas".to_string()]
+            ),
             vec!["add".to_string(), "@c9up/atlas".to_string()]
         );
     }
@@ -730,7 +755,12 @@ mod tests {
     #[test]
     fn install_args_pnpm_dev() {
         assert_eq!(
-            install_args(PackageManager::Pnpm, true, &["@c9up/atlas".to_string()]),
+            install_args(
+                PackageManager::Pnpm,
+                true,
+                false,
+                &["@c9up/atlas".to_string()]
+            ),
             vec![
                 "add".to_string(),
                 "-D".to_string(),
@@ -740,9 +770,45 @@ mod tests {
     }
 
     #[test]
+    fn install_args_pnpm_at_a_workspace_root_targets_the_root() {
+        assert_eq!(
+            install_args(
+                PackageManager::Pnpm,
+                true,
+                true,
+                &["@c9up/atlas".to_string()]
+            ),
+            vec![
+                "add".to_string(),
+                "-w".to_string(),
+                "-D".to_string(),
+                "@c9up/atlas".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn install_args_workspace_root_leaves_yarn_and_npm_alone() {
+        let pkg = ["@c9up/atlas".to_string()];
+        assert_eq!(
+            install_args(PackageManager::Yarn, false, true, &pkg),
+            vec!["add".to_string(), "@c9up/atlas".to_string()]
+        );
+        assert_eq!(
+            install_args(PackageManager::Npm, false, true, &pkg),
+            vec!["install".to_string(), "@c9up/atlas".to_string()]
+        );
+    }
+
+    #[test]
     fn install_args_yarn_regular() {
         assert_eq!(
-            install_args(PackageManager::Yarn, false, &["@c9up/photon".to_string()]),
+            install_args(
+                PackageManager::Yarn,
+                false,
+                false,
+                &["@c9up/photon".to_string()]
+            ),
             vec!["add".to_string(), "@c9up/photon".to_string()]
         );
     }
@@ -750,7 +816,12 @@ mod tests {
     #[test]
     fn install_args_yarn_dev() {
         assert_eq!(
-            install_args(PackageManager::Yarn, true, &["@c9up/photon".to_string()]),
+            install_args(
+                PackageManager::Yarn,
+                true,
+                false,
+                &["@c9up/photon".to_string()]
+            ),
             vec![
                 "add".to_string(),
                 "-D".to_string(),
@@ -762,7 +833,12 @@ mod tests {
     #[test]
     fn install_args_npm_regular() {
         assert_eq!(
-            install_args(PackageManager::Npm, false, &["@c9up/warden".to_string()]),
+            install_args(
+                PackageManager::Npm,
+                false,
+                false,
+                &["@c9up/warden".to_string()]
+            ),
             vec!["install".to_string(), "@c9up/warden".to_string()]
         );
     }
@@ -770,7 +846,12 @@ mod tests {
     #[test]
     fn install_args_npm_dev() {
         assert_eq!(
-            install_args(PackageManager::Npm, true, &["@c9up/warden".to_string()]),
+            install_args(
+                PackageManager::Npm,
+                true,
+                false,
+                &["@c9up/warden".to_string()]
+            ),
             vec![
                 "install".to_string(),
                 "--save-dev".to_string(),
