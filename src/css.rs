@@ -1316,6 +1316,26 @@ fn parse_selector(sel: &str) -> Option<Parsed> {
             }
         }
     }
+    // `:is(.\*\:x>*):is(svg)`, `:is(.\*\:x>*)[data-slot=y]`: Tailwind's `*:`
+    // variant followed by a condition on the child, which joins the target.
+    if let Some(end) = sel.strip_prefix(":is(").and_then(|_| closing(sel, 4)) {
+        let suffix = &sel[end + 1..];
+        if !suffix.is_empty() && combinators(suffix).is_some_and(|p| p.len() == 1) {
+            let mut p = parse_selector(&sel[4..end])?;
+            let c = compound(suffix)?;
+            let bare = p.target.get("relation").is_some()
+                && p.target["tag"].is_null()
+                && p.target["when"] == json!([])
+                && p.target["pseudo"].is_null();
+            if !bare || !c.classes.is_empty() || c.pseudo_element.is_some() {
+                return None;
+            }
+            p.target["tag"] = json!(c.tag);
+            p.target["when"] = json!(c.conds);
+            p.specificity += c.specificity;
+            return Some(p);
+        }
+    }
     let (parts, specificity) = complex(sel)?;
     let mut parts = parts.into_iter();
     let (_, first) = parts.next()?;
@@ -1615,6 +1635,9 @@ mod tests {
             r#"@media (width>=40rem){.sm\:flex{display:flex}}"#,
             r#".disabled\:opacity-50:disabled{opacity:.5}"#,
             r#".has-\[\>svg\]\:px-3:has(>svg){padding-inline:12px}"#,
+            r#":is(.\*\:\[svg\]\:row-span-2>*):is(svg){grid-row:span 2/span 2}"#,
+            r#":is(.\*\:\[svg\:not\(\[class\*\=\'size-\'\]\)\]\:size-4>*):is(svg:not([class*='size-'])){width:16px}"#,
+            r#":is(.\*\:data-\[slot\=alert-description\]\:text-muted>*)[data-slot=alert-description]{color:red}"#,
         ));
         let one = |c: &str| rules_of(&t, c).remove(0);
         assert_eq!(
@@ -1658,6 +1681,21 @@ mod tests {
             json!([{ "attribute": "disabled", "equals": null }])
         );
         assert_eq!(one("has-[>svg]:px-3")["when"], json!([{ "has": ">svg" }]));
+        // `*:[svg]:`, `*:data-[slot=x]:`: a condition on the child joins the target.
+        let span = one("*:[svg]:row-span-2");
+        assert_eq!(
+            span["target"],
+            json!({ "relation": "child", "tag": "svg", "when": [], "pseudo": null })
+        );
+        assert_eq!(span["specificity"], 11);
+        assert_eq!(
+            one("*:[svg:not([class*='size-'])]:size-4")["target"]["when"],
+            json!([{ "not": [{ "attribute": "class", "operator": "*", "value": "size-" }] }])
+        );
+        assert_eq!(
+            one("*:data-[slot=alert-description]:text-muted")["target"],
+            json!({ "relation": "child", "tag": null, "when": [{ "attribute": "data-slot", "equals": "alert-description" }], "pseudo": null })
+        );
         let t2 = compile(
             r#"@layer base{*,:after{border-color:#e5e5e5}body{background-color:#fff}[hidden]:where(:not([hidden=until-found])){display:none}::placeholder{opacity:1}}.\[\&_svg\:not\(\[class\*\=\'size-\'\]\)\]\:size-4 svg:not([class*='size-']){width:16px}"#,
         );
