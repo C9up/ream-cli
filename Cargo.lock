@@ -383,7 +383,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ream-cli"
-version = "0.3.25"
+version = "0.3.26"
 dependencies = [
  "base64",
  "clap",
