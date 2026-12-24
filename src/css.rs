@@ -1228,6 +1228,37 @@ fn relation(sel: &str) -> Option<Value> {
     }
 }
 
+/// `:is(<others> .utility)`, as Tailwind 4.3.5 says `group-*` and `peer-*`,
+/// in the form it had before: `.utility:is(<others> *)`. `None` for any other
+/// selector, such as `:is(.utility > *)`.
+fn utility_first(sel: &str) -> Option<String> {
+    let wrap = [":is(", ":where("]
+        .into_iter()
+        .find(|wrap| sel.starts_with(wrap))?;
+    if closing(sel, wrap.len()) != Some(sel.len() - 1) {
+        return None;
+    }
+    let inner = sel[wrap.len()..sel.len() - 1].trim();
+    if split_commas(inner).len() != 1 {
+        return None;
+    }
+    let parts = combinators(inner)?;
+    let [first, .., last] = parts.as_slice() else {
+        return None;
+    };
+    let nested = utility_first(last.1);
+    let own = nested.as_deref().unwrap_or(last.1);
+    // A variant's name has a colon; `[&_.item]:p-2` has its own class first.
+    let variant = |sel: &str| sel.starts_with('.') && ident(&sel[1..]).0.contains(':');
+    if !variant(own) || variant(first.1) {
+        return None;
+    }
+    let others = inner[..inner.len() - last.1.len()].trim_end();
+    // Before a pseudo-element, which ends a selector.
+    let at = own.find("::").unwrap_or(own.len());
+    Some(format!("{}{wrap}{others} *){}", &own[..at], &own[at..]))
+}
+
 /// A selector split at its top-level combinators: (combinator before, compound).
 fn combinators(sel: &str) -> Option<Vec<(Option<char>, &str)>> {
     let b = sel.as_bytes();
@@ -1459,7 +1490,8 @@ pub fn compile(css: &str) -> Value {
     let mut seen_known: HashSet<String> = HashSet::new();
     for rule in &flat {
         for sel in split_commas(&rule.selector) {
-            let sel = sel.trim();
+            let earlier = utility_first(sel.trim());
+            let sel = earlier.as_deref().unwrap_or(sel.trim());
             if !sel.starts_with('.') && !sel.starts_with(":where(.") && !sel.starts_with(":is(.") {
                 if let Some(entry) = element_rule(sel, rule, &resolve) {
                     rules.push(entry);
@@ -1599,6 +1631,34 @@ mod tests {
                 ["box-shadow", "var(--tw-ring-shadow), var(--tw-shadow)"]
             ])
         );
+    }
+
+    #[test]
+    fn reads_group_and_peer_with_the_utility_last() {
+        let same = |now: &str, before: &str| {
+            let [now, before] = [now, before].map(|css| compile(css)["rules"].clone());
+            assert_eq!(now, before);
+            assert!(now[0]["class"].is_string());
+        };
+        same(
+            r#":is(:where(.group)[data-state=open] .group-data-\[state\=open\]\:hidden){display:none}"#,
+            r#".group-data-\[state\=open\]\:hidden:is(:where(.group)[data-state=open] *){display:none}"#,
+        );
+        same(
+            r#":is(:where(.peer):checked ~ .peer-checked\:p-2){padding:8px}"#,
+            r#".peer-checked\:p-2:is(:where(.peer):checked~*){padding:8px}"#,
+        );
+        same(
+            r#":is(:where(.peer):checked~:is(:where(.group\/s)[data-x=a] .group-data-\[x\=a\]\/s\:peer-checked\:p-2)){padding:8px}"#,
+            r#".group-data-\[x\=a\]\/s\:peer-checked\:p-2:is(:where(.group\/s)[data-x=a] *):is(:where(.peer):checked~*){padding:8px}"#,
+        );
+        same(
+            r#":is(.dark .dark\:p-2){padding:8px}"#,
+            r#".dark\:p-2:is(.dark *){padding:8px}"#,
+        );
+        // The utility stays the first where the other is its descendant.
+        let t = compile(r#":is(.\*\:p-2 > *){padding:8px}"#);
+        assert_eq!(t["rules"][0]["class"], "*:p-2");
     }
 
     #[test]
