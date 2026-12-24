@@ -1228,35 +1228,48 @@ fn relation(sel: &str) -> Option<Value> {
     }
 }
 
-/// `:is(<others> .utility)`, as Tailwind 4.3.5 says `group-*` and `peer-*`,
-/// in the form it had before: `.utility:is(<others> *)`. `None` for any other
-/// selector, such as `:is(.utility > *)`.
+/// A selector with its utility first, which is where `parse_selector` reads
+/// it. Tailwind 4.3.5 wraps what a variant adds around the utility:
+///
+/// - `:is(:where(.group):hover .u)[data-x]` is `.u:is(:where(.group):hover *)[data-x]`;
+/// - `:is(.u > *)[data-x]` is `.u > *[data-x]`;
+/// - `:where([data-x]) .u`, as it always wrote `in-*`, is `.u:is(:where([data-x]) *)`.
+///
+/// `None` for any other, which is to be read as it is.
 fn utility_first(sel: &str) -> Option<String> {
-    let wrap = [":is(", ":where("]
-        .into_iter()
-        .find(|wrap| sel.starts_with(wrap))?;
-    if closing(sel, wrap.len()) != Some(sel.len() - 1) {
-        return None;
+    let first = combinators(sel)?.first()?.1;
+    if let Some(end) = first
+        .strip_prefix(":is(")
+        .and_then(|_| closing(first, ":is(".len()))
+    {
+        let inner = first[":is(".len()..end].trim();
+        if split_commas(inner).len() == 1 && combinators(inner)?.len() > 1 {
+            let plain = utility_first(inner);
+            let plain = plain.as_deref().unwrap_or(inner);
+            if plain.starts_with('.') {
+                // What follows the wrap goes on: `[data-x]`, `::after`, ` > svg`.
+                let start = sel.find(first)? + end + 1;
+                let at = plain.find("::").unwrap_or(plain.len());
+                return Some(format!("{}{}{}", &plain[..at], &sel[start..], &plain[at..]));
+            }
+        }
     }
-    let inner = sel[wrap.len()..sel.len() - 1].trim();
-    if split_commas(inner).len() != 1 {
-        return None;
-    }
-    let parts = combinators(inner)?;
-    let [first, .., last] = parts.as_slice() else {
+    let parts = combinators(sel)?;
+    let [(_, first), .., (_, last)] = parts.as_slice() else {
         return None;
     };
-    let nested = utility_first(last.1);
-    let own = nested.as_deref().unwrap_or(last.1);
     // A variant's name has a colon; `[&_.item]:p-2` has its own class first.
     let variant = |sel: &str| sel.starts_with('.') && ident(&sel[1..]).0.contains(':');
-    if !variant(own) || variant(first.1) {
+    let nested = utility_first(last);
+    let own = nested.as_deref().unwrap_or(last);
+    if !variant(own) || variant(first) {
         return None;
     }
-    let others = inner[..inner.len() - last.1.len()].trim_end();
+    let others = sel.trim_end();
+    let others = others[..others.len() - last.len()].trim_end();
     // Before a pseudo-element, which ends a selector.
     let at = own.find("::").unwrap_or(own.len());
-    Some(format!("{}{wrap}{others} *){}", &own[..at], &own[at..]))
+    Some(format!("{}:is({others} *){}", &own[..at], &own[at..]))
 }
 
 /// A selector split at its top-level combinators: (combinator before, compound).
@@ -1659,6 +1672,31 @@ mod tests {
         // The utility stays the first where the other is its descendant.
         let t = compile(r#":is(.\*\:p-2 > *){padding:8px}"#);
         assert_eq!(t["rules"][0]["class"], "*:p-2");
+        // What a variant adds after the wrap is the child's.
+        same(
+            r#":is(.\*\:data-\[slot\=x\]\:p-2 > *)[data-slot="x"]{padding:8px}"#,
+            r#".\*\:data-\[slot\=x\]\:p-2 > *[data-slot="x"]{padding:8px}"#,
+        );
+        same(
+            r#":is(:is(:where(.group\/m)[data-align="end"] .group-data-\[align\=end\]\/m\:\*\:data-slot\:p-2) > *)[data-slot]{padding:8px}"#,
+            r#".group-data-\[align\=end\]\/m\:\*\:data-slot\:p-2:is(:where(.group\/m)[data-align="end"] *) > *[data-slot]{padding:8px}"#,
+        );
+        same(
+            r#":is(:where(.group\/t):focus-visible .group-focus-visible\/t\:data-x\:p-2)[data-x]{padding:8px}"#,
+            r#".group-focus-visible\/t\:data-x\:p-2:is(:where(.group\/t):focus-visible *)[data-x]{padding:8px}"#,
+        );
+        same(
+            r#":is(:where(.group)[data-x] .group-data-x\:after\:p-2)::after{padding:8px}"#,
+            r#".group-data-x\:after\:p-2:is(:where(.group)[data-x] *)::after{padding:8px}"#,
+        );
+        same(
+            r#":where([data-slot="card"]) .in-data-\[slot\=card\]\:p-2:focus{padding:8px}"#,
+            r#".in-data-\[slot\=card\]\:p-2:focus:is(:where([data-slot="card"]) *){padding:8px}"#,
+        );
+        same(
+            r#":is(.\*\*\:p-2 *)[data-x]{padding:8px}"#,
+            r#".\*\*\:p-2 *[data-x]{padding:8px}"#,
+        );
     }
 
     #[test]
