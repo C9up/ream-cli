@@ -18,7 +18,10 @@ pub fn require_ts_loader() -> Result<(), String> {
 /// which would race every other test in the binary.
 pub fn require_ts_loader_at(root: &std::path::Path) -> Result<(), String> {
     if crate::tools::find_package(root, "@swc-node/register").is_some() {
-        return Ok(());
+        return match unsupported_typescript(root) {
+            Some(version) => Err(unsupported_typescript_message(&version)),
+            None => Ok(()),
+        };
     }
     // Declared but absent means the tree is stale, and `pnpm install` is the
     // fix — telling the user to `add` a dependency they already declared sends
@@ -37,6 +40,46 @@ pub fn require_ts_loader_at(root: &std::path::Path) -> Result<(), String> {
         fix
     ))
 }
+
+/// The version of TypeScript the loader gets, when it cannot work with it.
+///
+/// TypeScript 7 no longer exports the compiler API from `typescript`, only its
+/// version, and `@swc-node/register` reads that API as it loads: Node dies on
+/// `Cannot read properties of undefined (reading 'Js')`. The loader's own peer
+/// range decides, so a release of it that accepts TypeScript 7 passes.
+pub fn unsupported_typescript(root: &std::path::Path) -> Option<String> {
+    let manifest = |dir: &std::path::Path| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).ok()?).ok()
+    };
+    let loader = crate::tools::find_package(root, "@swc-node/register")?;
+    let range = manifest(&loader)?["peerDependencies"]["typescript"]
+        .as_str()?
+        .replace(' ', "");
+    if !range.ends_with("<7") {
+        return None;
+    }
+    // Resolved from the loader, as Node does: under pnpm that is not always
+    // the `typescript` of the project.
+    let typescript = crate::tools::find_package(&loader, "typescript")?;
+    let version = manifest(&typescript)?["version"].as_str()?.to_string();
+    let major: u32 = version.split('.').next()?.parse().ok()?;
+    (major >= 7).then_some(version)
+}
+
+/// What to tell a project whose TypeScript the loader cannot work with. The
+/// two aliases are the side-by-side setup TypeScript 7 documents: `tsc` stays
+/// version 7, and what imports `typescript` gets version 6.
+pub fn unsupported_typescript_message(version: &str) -> String {
+    format!(
+        "@swc-node/register, which runs your TypeScript, does not work with TypeScript {version}.\n  \
+         Keep TypeScript 7 for `tsc` and give version 6 to the loader:\n  \
+         {TYPESCRIPT_SIDE_BY_SIDE}\n  \
+         Or go back to TypeScript 6: pnpm add -D typescript@6"
+    )
+}
+
+pub const TYPESCRIPT_SIDE_BY_SIDE: &str =
+    "pnpm add -D typescript@npm:@typescript/typescript6@^6 @typescript/native@npm:typescript@^7";
 
 fn inherited_status(cmd: &str, args: &[&str]) -> Result<ExitStatus, String> {
     // Through the resolver: an assets command such as `pnpm` or `vite` is a
@@ -338,6 +381,12 @@ pub fn dev_args() -> Vec<String> {
 /// `ERR_REQUIRE_CYCLE_MODULE`, which names neither cause nor fix (a React
 /// Native project's package.json has no type, and its tsconfig).
 pub fn rc_read_error(root: &std::path::Path, stderr: &str) -> String {
+    if let Some(version) = unsupported_typescript(root) {
+        return format!(
+            "Could not read reamrc.ts:\n{}",
+            unsupported_typescript_message(&version)
+        );
+    }
     let stderr = stderr.trim();
     let typed = std::fs::read_to_string(root.join("package.json"))
         .ok()
@@ -2837,6 +2886,43 @@ mod tests {
     fn ts_loader_guard_lets_an_installed_project_through() {
         let dir = loader_fixture("installed");
         std::fs::create_dir_all(dir.join("node_modules/@swc-node/register")).unwrap();
+        assert!(require_ts_loader_at(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The loader and the TypeScript it resolves, as an install lays them out.
+    fn install_loader(dir: &std::path::Path, peer: &str, typescript: &str) {
+        let modules = dir.join("node_modules");
+        std::fs::create_dir_all(modules.join("@swc-node/register")).unwrap();
+        std::fs::create_dir_all(modules.join("typescript")).unwrap();
+        std::fs::write(
+            modules.join("@swc-node/register/package.json"),
+            format!(r#"{{"peerDependencies":{{"typescript":"{peer}"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            modules.join("typescript/package.json"),
+            format!(r#"{{"version":"{typescript}"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn typescript_7_is_refused_with_the_setup_that_works() {
+        let dir = loader_fixture("ts7");
+        install_loader(&dir, ">= 4.3 < 7", "7.1.2");
+        let err = require_ts_loader_at(&dir).unwrap_err();
+        assert!(err.contains("TypeScript 7.1.2"), "{err}");
+        assert!(err.contains(TYPESCRIPT_SIDE_BY_SIDE), "{err}");
+        // `android:build` reads the rc file without the guard.
+        let err = rc_read_error(&dir, "TypeError: reading 'Js'");
+        assert!(err.starts_with("Could not read reamrc.ts:"), "{err}");
+        assert!(err.contains(TYPESCRIPT_SIDE_BY_SIDE), "{err}");
+
+        // TypeScript 6 under the same name, or a loader that accepts 7.
+        install_loader(&dir, ">= 4.3 < 7", "6.0.2");
+        assert!(require_ts_loader_at(&dir).is_ok());
+        install_loader(&dir, ">= 4.3 < 8", "7.1.2");
         assert!(require_ts_loader_at(&dir).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }

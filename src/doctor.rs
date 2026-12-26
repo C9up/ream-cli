@@ -406,6 +406,17 @@ fn check_ts_loader() -> Check {
 fn check_ts_loader_at(root: &Path) -> Check {
     const NAME: &str = "@swc-node/register";
     if crate::tools::find_package(root, "@swc-node/register").is_some() {
+        if let Some(version) = crate::commands::unsupported_typescript(root) {
+            return Check {
+                name: NAME,
+                status: Status::Fail,
+                message: format!("does not work with TypeScript {version}"),
+                fix: Some(format!(
+                    "Run `{}`",
+                    crate::commands::TYPESCRIPT_SIDE_BY_SIDE
+                )),
+            };
+        }
         return Check {
             name: NAME,
             status: Status::Pass,

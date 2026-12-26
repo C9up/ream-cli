@@ -373,6 +373,9 @@ pub fn configure_with_flags(
                 package
             ));
         }
+        if let Some(version) = crate::commands::unsupported_typescript(std::path::Path::new(".")) {
+            return Err(crate::commands::unsupported_typescript_message(&version));
+        }
         // Forward the original stderr so the user sees the real error
         // (syntax error, top-level throw, missing transitive dep, etc.).
         eprint!("{}", stderr);
