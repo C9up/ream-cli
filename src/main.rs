@@ -627,12 +627,22 @@ fn main() {
         Commands::Configure { package, force, flags } => add::parse_flag_pairs(&flags)
             .and_then(|pairs| match codemods::configure_with_flags(&package, force, &pairs)? {
                 codemods::ConfigureOutcome::Configured => Ok(()),
-                codemods::ConfigureOutcome::NoHook => Err(format!(
-                    "Package '{0}' is not installed or does not export a configure() function.\n  \
-                     Install it first: pnpm add {0}\n  \
-                     The package must export {{ configure }} from its entry point or ./configure subpath.",
-                    package
-                )),
+                codemods::ConfigureOutcome::NoHook => {
+                    let installed = std::env::current_dir()
+                        .is_ok_and(|dir| codemods::is_installed(&package, &dir));
+                    if installed {
+                        println!(
+                            "\n  {} is installed and has no configure() hook: nothing to configure.\n",
+                            package
+                        );
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "Package '{0}' is not installed.\n  Install it first: pnpm add {0}",
+                            package
+                        ))
+                    }
+                }
             }),
         Commands::Mcp { action } => match action {
             McpAction::Install => mcp::install(),

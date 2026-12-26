@@ -52,13 +52,23 @@ fn is_loader_missing(stderr: &str) -> bool {
 ///
 /// `ream add` downgrades `NoHook` to a stderr note + exit 0 (the install
 /// already succeeded; the absence of a hook is a property of the package, not
-/// a runtime failure). `ream configure` keeps the historic behaviour of
-/// raising an error in that case (the maintainer asked for "configure" — a
-/// missing hook is the explicit failure mode for that command).
+/// a runtime failure). `ream configure` does the same for an installed package
+/// ([`is_installed`]), and fails for one that is not there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigureOutcome {
     Configured,
     NoHook,
+}
+
+/// Whether `package` is in a `node_modules` of `from` or of a folder above it,
+/// where Node looks for it.
+pub fn is_installed(package: &str, from: &std::path::Path) -> bool {
+    from.ancestors().any(|dir| {
+        dir.join("node_modules")
+            .join(package)
+            .join("package.json")
+            .is_file()
+    })
 }
 
 /// Validate an npm package name.

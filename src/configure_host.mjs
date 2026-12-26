@@ -117,6 +117,17 @@ class ConfigurePrompt extends Prompt {
 
 const codemods = createCodemods({ force: INPUT.force })
 const ui = new Ui()
+
+// A file that already exists is left as it is: say so, or the command reads as
+// if it had written it.
+const makeUsingStub = codemods.makeUsingStub
+codemods.makeUsingStub = async (...args) => {
+  const generated = await makeUsingStub.apply(codemods, args)
+  if (generated?.status === 'skipped') {
+    ui.logger.info(`${generated.path} already exists, left unchanged (--force overwrites it)`)
+  }
+  return generated
+}
 const command = Object.assign(Object.create(codemods), {
   name: INPUT.name,
   force: INPUT.force,

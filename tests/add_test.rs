@@ -443,11 +443,8 @@ fn missing_configure_hook_warns_not_errors_under_add() {
 }
 
 #[test]
-fn configure_subcommand_errors_when_no_hook_export() {
-    // Mirror of the above but for `ream configure`: a missing configure
-    // export MUST exit 1 (the legacy contract preserved through the
-    // configure_with_flags refactor).
-    let p = ream_project("configure-nohook");
+fn configure_subcommand_errors_when_the_package_is_not_installed() {
+    let p = ream_project("configure-absent");
     install_stub_ts_loader(&p);
     let output = cli()
         .arg("configure")
@@ -457,14 +454,14 @@ fn configure_subcommand_errors_when_no_hook_export() {
         .expect("ream configure");
     assert!(
         !output.status.success(),
-        "ream configure should exit non-zero when configure hook is missing, stdout: {}\nstderr: {}",
+        "ream configure should exit non-zero when the package is missing, stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("does not export a configure() function"),
-        "expected configure-export error, got: {}",
+        stderr.contains("'@community/something' is not installed"),
+        "expected a not-installed error, got: {}",
         stderr
     );
 }

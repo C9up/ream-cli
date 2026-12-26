@@ -51,6 +51,9 @@ export function createCodemods(options = {}) {
   return {
     async addProvider(path) { record({ addProvider: path, force: options.force === true }) },
     async addEnvVars(vars) { record({ addEnvVars: vars }) },
+    async makeUsingStub(root, stub) {
+      return { path: 'config/x.ts', contents: '', status: stub === 'old.stub' ? 'skipped' : 'created' }
+    },
   }
 }
 const reached = async (message) => { throw new Error(`the interactive prompt was reached for "${message}"`) }
@@ -364,4 +367,39 @@ fn ream_add_hands_the_same_command_to_the_hook() {
         p.read("calls.log").trim(),
         r#"{"addEnvVars":{"LOCK_STORE":"memory"}}"#
     );
+}
+
+#[test]
+fn a_config_file_left_alone_is_reported() {
+    let p = TempProject::new("skipped");
+    p.package(
+        "stub-pkg",
+        r#"export async function configure(command) {
+  const codemods = await command.createCodemods()
+  const old = await codemods.makeUsingStub('stubs', 'old.stub')
+  const fresh = await codemods.makeUsingStub('stubs', 'new.stub')
+  console.log(`statuses: ${old.status} ${fresh.status}`)
+}"#,
+    );
+
+    let output = p.ream(&["configure", "stub-pkg"], &[]);
+    let out = text(&output);
+    assert!(output.status.success(), "{out}");
+    assert!(out.contains("statuses: skipped created"), "{out}");
+    assert_eq!(
+        out.matches("already exists, left unchanged").count(),
+        1,
+        "{out}"
+    );
+}
+
+#[test]
+fn an_installed_package_without_a_hook_needs_no_configuration() {
+    let p = TempProject::new("no-hook");
+    p.package("plain-pkg", "export const answer = 42");
+
+    let output = p.ream(&["configure", "plain-pkg"], &[]);
+    let out = text(&output);
+    assert!(output.status.success(), "{out}");
+    assert!(out.contains("nothing to configure"), "{out}");
 }
