@@ -65,6 +65,11 @@ android {
     }
 }
 
+// As Java above: left out, it is the JDK that runs Gradle.
+kotlin {
+    compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 }
+}
+
 dependencies {
 {{gradleDeps}}    // The JS engine, alone: libhermesvm.so (orbit's CMake builds the
     // libjsi.so it needs beside it) and libfbjni.so, which Hermes links.
