@@ -655,7 +655,7 @@ fn env_example(env: &str) -> String {
 ///
 /// This is what makes a missing `APP_KEY` a boot failure rather than a surprise
 /// on the first response that tries to sign a cookie. Config files read their
-/// values through it (`import env from '#start/env'`), which also loads the
+/// values through it (`import env from '#start/env.js'`), which also loads the
 /// `.env` files as an import side-effect, in every flow — server, console and
 /// tests alike.
 fn start_env(database: &str) -> String {
