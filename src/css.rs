@@ -330,12 +330,19 @@ fn media_of(prelude: &str) -> Vec<Media> {
     out
 }
 
+/// A declaration block kept from the stylesheet: an `@property` (its name
+/// and declarations) or an `@font-face`.
+enum Block {
+    Property(String, Vec<(String, String)>),
+    FontFace(Vec<(String, String)>),
+}
+
 fn flatten(
     nodes: Vec<Node>,
     media: &[Media],
     parent: Option<&str>,
     out: &mut Vec<Flat>,
-    props: &mut Vec<(String, Vec<(String, String)>)>,
+    blocks: &mut Vec<Block>,
 ) {
     for node in nodes {
         match node {
@@ -348,17 +355,18 @@ fn flatten(
                 "layer" if prelude.trim() == "properties" => {}
                 "layer" | "supports" | "scope" => {
                     if let Some(body) = body {
-                        flatten(body, media, parent, out, props);
+                        flatten(body, media, parent, out, blocks);
                     }
                 }
                 "media" => {
                     if let Some(body) = body {
                         let mut m = media.to_vec();
                         m.extend(media_of(&prelude));
-                        flatten(body, &m, parent, out, props);
+                        flatten(body, &m, parent, out, blocks);
                     }
                 }
-                "property" => props.push((prelude.trim().to_string(), decls)),
+                "property" => blocks.push(Block::Property(prelude.trim().to_string(), decls)),
+                "font-face" => blocks.push(Block::FontFace(decls)),
                 _ => {}
             },
             Node::Rule {
@@ -379,7 +387,7 @@ fn flatten(
                     });
                 }
                 if !nested.is_empty() {
-                    flatten(nested, media, Some(&selector), out, props);
+                    flatten(nested, media, Some(&selector), out, blocks);
                 }
             }
         }
@@ -1457,8 +1465,16 @@ pub fn compile(css: &str) -> Value {
     let mut parser = Parser::new(css);
     let tree = parser.block();
     let mut flat = Vec::new();
+    let mut blocks = Vec::new();
+    flatten(tree, &[], None, &mut flat, &mut blocks);
     let mut at_props = Vec::new();
-    flatten(tree, &[], None, &mut flat, &mut at_props);
+    let mut fonts = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Property(name, decls) => at_props.push((name, decls)),
+            Block::FontFace(decls) => fonts.extend(font_face(&decls)),
+        }
+    }
 
     // The theme: what :root / :host set (light) and what .dark overrides.
     let mut light = HashMap::new();
@@ -1576,7 +1592,72 @@ pub fn compile(css: &str) -> Value {
             rules.push(Value::Object(entry));
         }
     }
-    json!({ "version": 1, "properties": properties, "rules": rules, "inert": known })
+    let mut table =
+        json!({ "version": 1, "properties": properties, "rules": rules, "inert": known });
+    if !fonts.is_empty() {
+        table["fonts"] = Value::Array(fonts);
+    }
+    table
+}
+
+/// An `@font-face` as the table keeps it: its family, its weight range
+/// (`[400, 400]` for one weight), whether it is italic, and the files its
+/// `src` names, in order (`ream android:*` finds them in `mobile.assets`).
+/// A face without a family or a `url()` is left out: nothing could draw it.
+fn font_face(decls: &[(String, String)]) -> Option<Value> {
+    let get = |k: &str| {
+        decls
+            .iter()
+            .rev()
+            .find(|(p, _)| p == k)
+            .map(|(_, v)| v.trim())
+    };
+    let family = unquote(get("font-family")?);
+    if family.is_empty() {
+        return None;
+    }
+    let weight = |w: &str| match w {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        w => w
+            .parse::<f64>()
+            .ok()
+            .map(|n| n.round().clamp(1.0, 1000.0) as u32),
+    };
+    let weights: Vec<u32> = get("font-weight")
+        .unwrap_or("normal")
+        .split_whitespace()
+        .filter_map(weight)
+        .collect();
+    let (low, high) = match weights.as_slice() {
+        [w] => (*w, *w),
+        [a, b] => ((*a).min(*b), (*a).max(*b)),
+        _ => (400, 400),
+    };
+    let italic =
+        get("font-style").is_some_and(|s| s.starts_with("italic") || s.starts_with("oblique"));
+    let src: Vec<Value> = split_commas(get("src")?)
+        .iter()
+        .filter_map(|part| {
+            let part = part.trim();
+            let start = part.find("url(")? + 4;
+            let end = start + part[start..].find(')')?;
+            let url = unquote(part[start..end].trim());
+            (!url.is_empty()).then(|| Value::String(url))
+        })
+        .collect();
+    if src.is_empty() {
+        return None;
+    }
+    Some(json!({ "family": family, "weight": [low, high], "italic": italic, "src": src }))
+}
+
+/// A CSS string without its quotes.
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    let quoted = s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')));
+    if quoted { &s[1..s.len() - 1] } else { s }.to_string()
 }
 
 /// `ream css:compile <input> [-o out]`.
@@ -1864,6 +1945,32 @@ mod tests {
                 json!([["color", "color-mix(in oklab,currentcolor 50%,#00000000)"]])
             ]
         );
+    }
+
+    #[test]
+    fn keeps_the_font_faces() {
+        let t = compile(concat!(
+            r#"@font-face{font-family:"Atkinson Next";font-style:normal;font-weight:200 800;"#,
+            r#"src:url("/static/fonts/a.woff2") format("woff2-variations"),url(b.ttf)}"#,
+            r#"@font-face{font-family:Mono;font-weight:bold;font-style:italic;src:url('m.woff')}"#,
+            r#"@font-face{font-family:"Local only";src:local(Arial)}"#,
+            r#":root{--font-sans:"Atkinson Next", system-ui, sans-serif}"#,
+            r#".font-sans{font-family:var(--font-sans)}"#,
+        ));
+        assert_eq!(
+            t["fonts"],
+            json!([
+                { "family": "Atkinson Next", "weight": [200, 800], "italic": false,
+                  "src": ["/static/fonts/a.woff2", "b.ttf"] },
+                { "family": "Mono", "weight": [700, 700], "italic": true, "src": ["m.woff"] },
+            ])
+        );
+        assert_eq!(
+            rules_of(&t, "font-sans")[0]["declarations"],
+            json!([["font-family", "\"Atkinson Next\", system-ui, sans-serif"]])
+        );
+        // Without a face, the table has no `fonts`.
+        assert!(compile(".a{color:red}").get("fonts").is_none());
     }
 
     #[test]

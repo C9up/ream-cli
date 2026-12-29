@@ -298,6 +298,12 @@ fn app_assets(root: &Path, config: &MobileConfig, dir: &Path) -> Result<(), Stri
         let real = resolve_inside(&root, &from, &from)?;
         let mut open = vec![real.clone()];
         collect_assets(&root, &from, Path::new(""), &real, &mut open, &mut files)?;
+        if files.iter().any(|(name, _)| name.starts_with(FONTS_DIR)) {
+            return Err(format!(
+                "mobile.assets: {} is the folder ream-cli writes the app's fonts in: rename it",
+                assets.join(FONTS_DIR).display()
+            ));
+        }
         for own in OWN_ASSETS {
             if files.iter().any(|(name, _)| name == Path::new(own)) {
                 return Err(format!(
@@ -402,6 +408,10 @@ fn remove_stale_assets(base: &Path, dir: &Path, keep: &HashSet<PathBuf>) -> Resu
         let kind = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_dir() && relative == Path::new(FONTS_DIR) {
+            // font_assets keeps its own folder.
+            continue;
+        }
         if kind.is_dir() {
             remove_stale_assets(base, &path, keep)?;
             if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none()) {
@@ -907,7 +917,7 @@ impl Layout {
 /// which the bundler resolves `@c9up/orbit-styles` to). The entry is `mobile.css`, else
 /// `@import "tailwindcss"` scanning the mobile entry's directory. Without
 /// Tailwind installed the table is empty: every class is reported unknown.
-fn styles(layout: &Layout, config: &MobileConfig) -> Result<(), String> {
+fn styles(layout: &Layout, config: &MobileConfig) -> Result<Vec<Face>, String> {
     let out = layout.ream.join("orbit-styles.json");
     // The app's own Tailwind, from its node_modules.
     let bin = crate::tools::local_bin(&layout.root, "tailwindcss")
@@ -920,7 +930,8 @@ fn styles(layout: &Layout, config: &MobileConfig) -> Result<(), String> {
             "Tailwind is not installed: classes will not style the app (pnpm add -D tailwindcss @tailwindcss/cli)",
         );
         let empty = serde_json::json!({ "version": 1, "properties": {}, "rules": [], "inert": [] });
-        return write(&out, empty.to_string().as_bytes());
+        write(&out, empty.to_string().as_bytes())?;
+        return Ok(Vec::new());
     }
     let input = match &config.css {
         Some(css) => layout.root.join(css),
@@ -958,7 +969,172 @@ fn styles(layout: &Layout, config: &MobileConfig) -> Result<(), String> {
     }
     let css =
         std::fs::read_to_string(&compiled).map_err(|e| format!("{}: {e}", compiled.display()))?;
-    write(&out, crate::css::compile(&css).to_string().as_bytes())
+    let mut table = crate::css::compile(&css);
+    let faces = font_faces(&layout.root, config, &mut table);
+    write(&out, table.to_string().as_bytes())?;
+    Ok(faces)
+}
+
+/// An `@font-face` of the app's stylesheet whose file is in `mobile.assets`.
+#[derive(Debug, PartialEq)]
+struct Face {
+    family: String,
+    weight: (u32, u32),
+    italic: bool,
+    /// The file in the app.
+    source: PathBuf,
+    /// Its path in the APK's assets: the file itself, or its TrueType
+    /// decoding under `FONTS_DIR` for a WOFF or WOFF2 file.
+    asset: String,
+}
+
+/// The folder of the APK's assets ream-cli writes the app's fonts in: the
+/// faces (`fonts.json`) and the WOFF and WOFF2 files decoded, which
+/// Android's text stack cannot read.
+const FONTS_DIR: &str = "orbit-fonts";
+
+/// Find each `@font-face` of the table in `mobile.assets`. A `url()` is a
+/// path of the web app (`/static/fonts/a.woff2`): the first file of the
+/// folder it ends with is taken (`static/fonts/a.woff2`, `fonts/a.woff2`,
+/// `a.woff2`). A face none of whose files is there is reported and left
+/// out of the table, so its text falls back to the system font rather than
+/// to nothing.
+fn font_faces(root: &Path, config: &MobileConfig, table: &mut Value) -> Vec<Face> {
+    let Some(fonts) = table.get_mut("fonts").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let folder = config.assets.as_ref().map(|a| root.join(a));
+    let mut faces = Vec::new();
+    fonts.retain_mut(|font| {
+        let family = font["family"].as_str().unwrap_or("").to_string();
+        let urls: Vec<&str> = font["src"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let found = folder.as_ref().and_then(|folder| {
+            urls.iter().find_map(|url| {
+                let path = url.split(['?', '#']).next().unwrap_or("");
+                if path.contains("://") || path.starts_with("data:") {
+                    return None;
+                }
+                let parts: Vec<&str> = path
+                    .split('/')
+                    .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+                    .collect();
+                (0..parts.len()).find_map(|i| {
+                    let name = parts[i..].join("/");
+                    folder.join(&name).is_file().then_some(name)
+                })
+            })
+        });
+        let Some(name) = found else {
+            let names = urls.iter().map(|u| format!("url({u})")).collect::<Vec<_>>().join(", ");
+            crate::ui::warning(&match &config.assets {
+                Some(assets) => format!(
+                    "@font-face \"{family}\": none of {names} is in mobile.assets ({}): its text falls back to the system font",
+                    assets.display()
+                ),
+                None => format!(
+                    "@font-face \"{family}\": set mobile.assets to a folder that holds {names}: its text falls back to the system font"
+                ),
+            });
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        let asset = if lower.ends_with(".woff2") || lower.ends_with(".woff") {
+            format!("{FONTS_DIR}/{name}.ttf")
+        } else {
+            name.clone()
+        };
+        let weight = |i: usize| font["weight"][i].as_u64().unwrap_or(400) as u32;
+        faces.push(Face {
+            family,
+            weight: (weight(0), weight(1)),
+            italic: font["italic"].as_bool().unwrap_or(false),
+            source: folder.as_ref().map(|f| f.join(&name)).unwrap_or_default(),
+            asset: asset.clone(),
+        });
+        font["src"] = Value::String(asset);
+        true
+    });
+    if fonts.is_empty() {
+        if let Some(t) = table.as_object_mut() {
+            t.remove("fonts");
+        }
+    }
+    faces
+}
+
+/// Write the app's fonts in the APK's assets (`dir`): `FONTS_DIR/fonts.json`,
+/// which orbit reads to build a typeface, and each WOFF or WOFF2 file
+/// decoded into TrueType. What an earlier run left there is removed.
+fn font_assets(dir: &Path, faces: &[Face]) -> Result<(), String> {
+    let fonts = dir.join(FONTS_DIR);
+    let mut keep: HashSet<PathBuf> = HashSet::new();
+    if !faces.is_empty() {
+        let list: Vec<Value> = faces
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "family": f.family,
+                    "weight": [f.weight.0, f.weight.1],
+                    "italic": f.italic,
+                    "file": f.asset,
+                })
+            })
+            .collect();
+        write(
+            &fonts.join("fonts.json"),
+            Value::Array(list).to_string().as_bytes(),
+        )?;
+        keep.insert(PathBuf::from(FONTS_DIR).join("fonts.json"));
+        for face in faces {
+            let Some(relative) = face.asset.strip_prefix(&format!("{FONTS_DIR}/")) else {
+                continue;
+            };
+            let target = fonts.join(relative);
+            keep.insert(PathBuf::from(&face.asset));
+            let raw = std::fs::read(&face.source)
+                .map_err(|e| format!("{}: {e}", face.source.display()))?;
+            let woff2 = raw.starts_with(b"wOF2");
+            let decoded = if woff2 {
+                wuff::decompress_woff2(&raw)
+            } else {
+                wuff::decompress_woff1(&raw)
+            }
+            .map_err(|e| {
+                format!(
+                    "{}: not a readable WOFF{} file ({e:?})",
+                    face.source.display(),
+                    if woff2 { "2" } else { "" }
+                )
+            })?;
+            // Unchanged, the file is left alone: Gradle sees nothing new to package.
+            if std::fs::read(&target).ok().as_deref() != Some(decoded.as_slice()) {
+                write(&target, &decoded)?;
+            }
+        }
+    }
+    remove_stale_fonts(dir, &fonts, &keep)
+}
+
+fn remove_stale_fonts(base: &Path, dir: &Path, keep: &HashSet<PathBuf>) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_stale_fonts(base, &path, keep)?;
+            let _ = std::fs::remove_dir(&path);
+        } else if !keep.contains(path.strip_prefix(base).unwrap_or(&path)) {
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    if dir == base.join(FONTS_DIR) && keep.is_empty() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
 }
 
 pub fn generate(
@@ -1237,7 +1413,7 @@ pub fn generate(
         &round,
     )?;
     write(&layout.ream.join("bundle.mjs"), T_BUNDLER.as_bytes())?;
-    styles(layout, config)?;
+    let faces = styles(layout, config)?;
     // Android refuses plain http in a release build: an update server on
     // this computer (or the emulator's host) is let through, and only it.
     let security = main.join("res/xml/ream_network_security.xml");
@@ -1254,6 +1430,7 @@ pub fn generate(
         }
     }
     app_assets(&layout.root, config, &main.join("assets"))?;
+    font_assets(&main.join("assets"), &faces)?;
     // What the update package reads at the app's start (see @c9up/robledo).
     let updates_config = main.join("assets/ream-updates.json");
     match &config.updates {
@@ -2441,6 +2618,107 @@ mod tests {
             "{linked}"
         );
         assert!(!dir.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn finds_the_fonts_in_mobile_assets_and_decodes_woff() {
+        let root = project("fonts");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::create_dir_all(root.join("mobile/assets/fonts")).unwrap();
+        std::fs::copy(
+            fixtures.join("font.woff2"),
+            root.join("mobile/assets/fonts/a.woff2"),
+        )
+        .unwrap();
+        std::fs::copy(
+            fixtures.join("font.woff"),
+            root.join("mobile/assets/m.woff"),
+        )
+        .unwrap();
+        std::fs::copy(fixtures.join("font.ttf"), root.join("mobile/assets/b.ttf")).unwrap();
+        let config = parse_config(
+            &json!({ "mobile": { "name": "A", "id": "ch.c9up.a", "entry": "mobile/index.ts", "assets": "mobile/assets" } }),
+            &root,
+        )
+        .unwrap();
+        let mut table = json!({ "version": 1, "properties": {}, "rules": [], "inert": [], "fonts": [
+            // A path of the web app: found by the end it shares with the folder.
+            { "family": "A", "weight": [200, 800], "italic": false, "src": ["/static/fonts/a.woff2"] },
+            // A file elsewhere on the web is passed over for the next one.
+            { "family": "B", "weight": [400, 400], "italic": false, "src": ["https://cdn.example/b.ttf", "b.ttf"] },
+            { "family": "M", "weight": [700, 700], "italic": true, "src": ["m.woff?v=2"] },
+            // Not in the folder: reported, left out.
+            { "family": "Missing", "weight": [400, 400], "italic": false, "src": ["/fonts/nope.woff2"] },
+        ] });
+        let faces = font_faces(&root, &config, &mut table);
+        let assets: Vec<&str> = faces.iter().map(|f| f.asset.as_str()).collect();
+        assert_eq!(
+            assets,
+            [
+                "orbit-fonts/fonts/a.woff2.ttf",
+                "b.ttf",
+                "orbit-fonts/m.woff.ttf"
+            ]
+        );
+        assert_eq!(faces[0].weight, (200, 800));
+        assert!(faces[2].italic);
+        assert_eq!(
+            table["fonts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["src"].clone())
+                .collect::<Vec<_>>(),
+            [
+                json!("orbit-fonts/fonts/a.woff2.ttf"),
+                json!("b.ttf"),
+                json!("orbit-fonts/m.woff.ttf")
+            ]
+        );
+
+        let dir = temp("fonts-apk");
+        std::fs::create_dir_all(dir.join("orbit-fonts")).unwrap();
+        std::fs::write(dir.join("orbit-fonts/old.ttf"), "from an earlier run").unwrap();
+        app_assets(&root, &config, &dir).unwrap();
+        font_assets(&dir, &faces).unwrap();
+        let ttf = std::fs::read(fixtures.join("font.ttf")).unwrap();
+        for decoded in ["orbit-fonts/fonts/a.woff2.ttf", "orbit-fonts/m.woff.ttf"] {
+            let bytes = std::fs::read(dir.join(decoded)).unwrap();
+            assert_eq!(&bytes[..4], &[0, 1, 0, 0], "{decoded}: a TrueType file");
+            // As many tables as the font it was made from (WOFF2 rebuilds glyf: sizes differ).
+            assert_eq!(bytes[4..6], ttf[4..6], "{decoded}");
+        }
+        assert!(!dir.join("orbit-fonts/old.ttf").exists());
+        assert!(
+            dir.join("b.ttf").exists(),
+            "a TrueType file travels as the folder has it"
+        );
+        let list: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("orbit-fonts/fonts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            list[0],
+            json!({ "family": "A", "weight": [200, 800], "italic": false, "file": "orbit-fonts/fonts/a.woff2.ttf" })
+        );
+        // Copying the app's folder again leaves the fonts alone.
+        app_assets(&root, &config, &dir).unwrap();
+        assert!(dir.join("orbit-fonts/fonts.json").exists());
+        // No face any more: the folder goes.
+        font_assets(&dir, &[]).unwrap();
+        assert!(!dir.join("orbit-fonts").exists());
+        // A file that only says it is WOFF2 is an error, named.
+        std::fs::write(root.join("mobile/assets/fonts/a.woff2"), "wOF2 but not").unwrap();
+        let error = font_assets(&dir, &faces).unwrap_err();
+        assert!(
+            error.contains("a.woff2") && error.contains("WOFF2"),
+            "{error}"
+        );
+        // The app's folder may not hold ream-cli's.
+        std::fs::create_dir_all(root.join("mobile/assets/orbit-fonts")).unwrap();
+        std::fs::write(root.join("mobile/assets/orbit-fonts/x.ttf"), "").unwrap();
+        let clash = app_assets(&root, &config, &dir).unwrap_err();
+        assert!(clash.contains("orbit-fonts"), "{clash}");
     }
 
     #[test]
