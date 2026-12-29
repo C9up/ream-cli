@@ -554,15 +554,14 @@ fn main() {
                 git_init,
             },
         ),
-        Commands::Template { name, destination } => {
-            template::run(&name, destination.as_deref())
-        }
+        Commands::Template { name, destination } => template::run(&name, destination.as_deref()),
         Commands::Add {
             args,
             dev,
             force,
             package_manager,
-        } => add::split_add_args(&args, dev, force, package_manager).and_then(|request| add::run(&request)),
+        } => add::split_add_args(&args, dev, force, package_manager)
+            .and_then(|request| add::run(&request)),
         Commands::Dev { no_clear, assets } => commands::run_dev(!no_clear, &assets.into_flags()),
         Commands::Start => commands::run_start(),
         Commands::Build {
@@ -598,52 +597,57 @@ fn main() {
                 coverage_exclude,
             } = *args;
             commands::run_tests(
-            &commands::TestFlags {
-                suites: &suites,
-                threads,
-                reporters: reporters.as_deref(),
-                bail,
-                files: &files,
-                tags: &tags,
-                groups: &groups,
-                tests: &tests,
-                timeout,
-                retries,
-                failed,
-                watch,
-                poll,
-                no_clear,
-            },
-            commands::CoverageFlags {
-                enabled: coverage,
-                reporters: coverage_reporters.as_deref(),
-                dir: coverage_dir.as_deref(),
-                thresholds: coverage_thresholds.as_deref(),
-                include: coverage_include.as_deref(),
-                exclude: coverage_exclude.as_deref(),
-            },
-        )
+                &commands::TestFlags {
+                    suites: &suites,
+                    threads,
+                    reporters: reporters.as_deref(),
+                    bail,
+                    files: &files,
+                    tags: &tags,
+                    groups: &groups,
+                    tests: &tests,
+                    timeout,
+                    retries,
+                    failed,
+                    watch,
+                    poll,
+                    no_clear,
+                },
+                commands::CoverageFlags {
+                    enabled: coverage,
+                    reporters: coverage_reporters.as_deref(),
+                    dir: coverage_dir.as_deref(),
+                    thresholds: coverage_thresholds.as_deref(),
+                    include: coverage_include.as_deref(),
+                    exclude: coverage_exclude.as_deref(),
+                },
+            )
         }
-        Commands::Configure { package, force, flags } => add::parse_flag_pairs(&flags)
-            .and_then(|pairs| match codemods::configure_with_flags(&package, force, &pairs)? {
-                codemods::ConfigureOutcome::Configured => Ok(()),
-                codemods::ConfigureOutcome::NoHook => {
-                    let installed = std::env::current_dir()
-                        .is_ok_and(|dir| codemods::is_installed(&package, &dir));
-                    if installed {
-                        println!(
-                            "\n  {} is installed and has no configure() hook: nothing to configure.\n",
-                            package
-                        );
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "Package '{0}' is not installed.\n  Install it first: pnpm add {0}",
-                            package
-                        ))
-                    }
+        Commands::Configure {
+            package,
+            force,
+            flags,
+        } => add::parse_flag_pairs(&flags).and_then(|pairs| match codemods::configure_with_flags(
+            &package, force, &pairs,
+        )? {
+            codemods::ConfigureOutcome::Configured => Ok(()),
+            codemods::ConfigureOutcome::NoHook => {
+                let installed =
+                    std::env::current_dir().is_ok_and(|dir| codemods::is_installed(&package, &dir));
+                if installed {
+                    println!(
+                        "\n  {} is installed and has no configure() hook: nothing to configure.\n",
+                        package
+                    );
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Package '{0}' is not installed.\n  Install it first: pnpm add {0}",
+                        package
+                    ))
                 }
-            }),
+            }
+        }),
         Commands::Mcp { action } => match action {
             McpAction::Install => mcp::install(),
             McpAction::Uninstall => mcp::uninstall(),
@@ -665,9 +669,13 @@ fn main() {
             enum_values,
         }),
         Commands::AndroidBuild { release, aab } => mobile::run_build(release || aab, aab),
-        Commands::AndroidRun { release, device } => mobile::run_on_device(release, device.as_deref()),
+        Commands::AndroidRun { release, device } => {
+            mobile::run_on_device(release, device.as_deref())
+        }
         Commands::AndroidPublish { key } => mobile::run_publish(key.as_deref()),
-        Commands::GenerateUpdateKey { out, force } => mobile::run_generate_update_key(out.as_deref(), force),
+        Commands::GenerateUpdateKey { out, force } => {
+            mobile::run_generate_update_key(out.as_deref(), force)
+        }
         Commands::CssCompile { input, out } => css::run_compile(&input, out.as_deref()),
         Commands::Repl => commands::run_repl(),
         Commands::Info => commands::info(),
